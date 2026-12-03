@@ -192,7 +192,7 @@ jobs:
 
       # Same version as infra/proxmox/versions.tf requires; don't rely on
       # whatever the runner image happens to ship.
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.14.7"
 

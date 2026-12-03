@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dns
+  namespace: argocd
+  annotations:
+    # Early: no component can find its dependencies before DNS resolves. Still
+    # after the CCM — pods aren't scheduled before the node is initialised.
+    argocd.argoproj.io/sync-wave: "-21"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/dns
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [ServerSideApply=true]

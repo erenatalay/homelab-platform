@@ -1,0 +1,33 @@
+# ----------------------------------------------------------------------------
+# Egress allowlists for the platform namespaces (ADR-0024)
+#
+# Each file: default-deny egress for the whole namespace, then exactly the destinations that
+# component needs (DNS, the API, its peers, and the internet only on the ports it uses — never the
+# VPC, the home LAN or the tailnet unless it has to). A compromised pod can then neither exfiltrate
+# freely nor move sideways into the network.
+#
+# Rolled out in PHASES, because none of this could be tested live when it was written and a wrong
+# egress rule shows up only as timeouts. Enable the next phase after the previous one has run a day
+# without errors (ADR-0024 lists what to check). Phase 3 comes last on purpose: if ArgoCD's own
+# policy is wrong, ArgoCD can't sync the fix and it must be repaired with kubectl.
+#
+# Not covered: kube-system (k3s core: CoreDNS needs upstream DNS, Traefik, kube-vip — host network),
+# cert-manager and the Cluster API namespaces (installed by clusterctl, not ArgoCD).
+# The application namespaces are covered per service by the chart (networkPolicy.egress).
+# ----------------------------------------------------------------------------
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  # Phase 1 — narrow, easy to verify
+  - external-secrets.yaml
+  # Phase 2 — same pattern as phase 1 (DNS, the API, its peers), which ran clean in production
+  - csi-proxmox.yaml
+  - cosign-system.yaml
+  - cnpg-system.yaml
+  # Headlamp: API server only, same shape as phase 2
+  - headlamp.yaml
+  # Phase 3a — monitoring scrapes the VPC and every pod, Tailscale proxies reach the backends
+  - monitoring.yaml
+  - tailscale.yaml
+  # Phase 3b — LAST, in its own commit: if ArgoCD's own policy is wrong it can't sync the fix
+  - argocd.yaml

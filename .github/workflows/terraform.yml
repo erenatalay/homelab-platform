@@ -1,0 +1,120 @@
+# Terraform's role in CI: show WHAT WILL CHANGE on a PR.
+#
+# Applying is deliberately NOT done here. Same reasoning as not running
+# `kubectl` against the cluster (ADR-0001): a compromised CI must not turn
+# into direct infrastructure control. `terraform apply` is manual, via `make proxmox`.
+#
+# This is a deliberate boundary, not borrowed security: a pipeline that applies
+# without anyone reading the plan turns review into theatre.
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "infra/proxmox/**"
+      - "infra/capi/**"
+      - "infra/cloudflare/**"
+      - ".github/workflows/terraform.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.14.7"
+
+      - name: Format
+        run: terraform -chdir=infra/proxmox fmt -check -recursive
+
+      - name: Init
+        # -backend=false: CI has no access to state, and shouldn't. So the plan
+        # here answers "is the configuration consistent", not "does the resource
+        # exist". The real plan is taken manually before apply.
+        run: terraform -chdir=infra/proxmox init -backend=false -input=false
+
+      - name: Validate
+        run: terraform -chdir=infra/proxmox validate -no-color
+
+      # Your domain on Cloudflare (ADR-0028): same checks, no state, no token.
+      - name: Cloudflare — fmt, init, validate
+        run: |
+          terraform -chdir=infra/cloudflare fmt -check -recursive
+          terraform -chdir=infra/cloudflare init -backend=false -input=false
+          terraform -chdir=infra/cloudflare validate -no-color
+
+      # VMs are created by Cluster API, not Terraform. The cluster definition is
+      # made of CRDs; validating against the schema needs no access to Proxmox.
+      - name: CAPI cluster definition
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz \
+            | tar xz -C /usr/local/bin kubeconform
+          make capi-check
+
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        run: |
+          cd infra/proxmox
+          tflint --init
+          tflint --format compact
+
+      # Security: Terraform-specific misconfigurations — ports open to the world,
+      # unencrypted disks, exposed management interfaces.
+      - name: Trivy — IaC scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: infra/proxmox
+          format: table
+          output: trivy-iac.txt
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      # Run summary instead of the Security tab: see checks.yml.
+      - name: Write the Trivy report to the summary
+        if: always()
+        run: |
+          {
+            echo "### Trivy — IaC"
+            echo '```'
+            cat trivy-iac.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Write a summary of the change to the PR, so the reviewer can answer
+      # "what is changing" without opening every file.
+      - name: Post the summary to the PR
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = [
+              '### terraform',
+              '',
+              '`fmt`, `validate`, `tflint` and the IaC scan ran.',
+              '',
+              '> This workflow **never applies** and never reads the state.',
+              '> For a real plan: `make plan`',
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const mine = comments.find(c =>
+              c.user.type === 'Bot' && c.body.startsWith('### terraform'));
+            if (mine) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: mine.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body,
+              });
+            }

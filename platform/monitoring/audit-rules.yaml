@@ -1,0 +1,157 @@
+# ----------------------------------------------------------------------------
+# Audit log alerts — LogsQL over VictoriaLogs (ADR-0010, ADR-0014)
+#
+# Source: the API server audit log, brought into VictoriaLogs as the stdout of
+# the `audit-log` container (platform/logging/audit-log.yaml). vlagent parses
+# each JSON event into fields, nested keys flattened with dots:
+# `objectRef.resource`, `user.username`, `responseStatus.code`, …
+#
+# Before: Promtail turned audit lines into counters (promtail_custom_audit_*)
+# and PromQL alerted on the counters. Now the alert queries the events
+# directly — no counter definitions to keep in sync with the rules.
+#
+# `type: vlogs`: vmalert sends these groups to VictoriaLogs (through the
+# chart's internal vmauth) instead of VictoriaMetrics. Each query covers the
+# last `interval`; every row a `stats by (...)` returns is one alert instance.
+#
+# What these alerts share: none of them says "the system broke". They all
+# say "someone did something, you need to see it". That's why most are
+# `warning` and none of them pages at night — except two.
+# ----------------------------------------------------------------------------
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: platform-lab-audit
+  namespace: monitoring
+spec:
+  groups:
+    - name: platform-lab.audit
+      type: vlogs
+      interval: 1m
+      rules:
+        # exec is only in the `oncall` role in RBAC and counts as break-glass.
+        # Using it isn't forbidden; it being INVISIBLE is.
+        - alert: ProdExecUsed
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            objectRef.subresource:in(exec, attach, portforward)
+            objectRef.namespace:~"-prod$"
+            | rename objectRef.namespace as namespace, user.username as user
+            | stats by (namespace, user) count() as events
+          labels: { severity: warning }
+          annotations:
+            summary: "exec into a container in {{ $labels.namespace }} ({{ $labels.user }})"
+            description: >-
+              The break-glass permission was used. It can be legitimate — that is
+              what incident response looks like. If nobody expected it, investigate.
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/audit-alert.md"
+
+        # A human user read a secret. Service accounts and the control plane's
+        # own components (system:*) are excluded: their secret reads are normal
+        # operation and constant.
+        #
+        # NO human role in RBAC can read `secrets`. So if this alert fires,
+        # either someone is in the `platform-admin` group or there's a gap in
+        # RBAC. Both are worth a look.
+        - alert: HumanReadSecret
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            objectRef.resource:=secrets
+            -user.username:~"^system:"
+            | rename objectRef.namespace as namespace, user.username as user
+            | stats by (namespace, user) count() as events
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.user }} read a secret ({{ $labels.namespace }})"
+            description: >-
+              No human role is allowed to read secrets
+              (platform/rbac/). If this request went through, either platform-admin
+              was used or there is a hole in the permissions.
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/audit-alert.md"
+
+        # RBAC should change via GitOps: platform/rbac/ -> ArgoCD.
+        # ArgoCD's service account is excluded; any other change was made by
+        # hand, and `selfHeal` will revert it anyway — but first you need to
+        # know why it was made. Reads are excluded: only writes change anything.
+        - alert: RbacChangedByHand
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            objectRef.apiGroup:="rbac.authorization.k8s.io"
+            verb:in(create, update, patch, delete, deletecollection)
+            -user.username:="system:serviceaccount:argocd:argocd-application-controller"
+            | rename user.username as user
+            | stats by (user) count() as events
+          labels: { severity: critical }
+          annotations:
+            summary: "RBAC changed outside ArgoCD ({{ $labels.user }})"
+            description: >-
+              This is the main path to privilege escalation. If the change is not in
+              Git, ArgoCD reverts it, but it was in effect until then.
+              The audit log has the full body (RequestResponse level).
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/audit-alert.md"
+
+        # Unauthenticated requests: should be ZERO in normal operation (health
+        # endpoints are dropped by the audit policy). If not, either something is
+        # misconfigured or someone is knocking on the door.
+        - alert: AnonymousRequest
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            user.username:="system:anonymous"
+            | stats count() as events
+            | filter events:>0
+          labels: { severity: warning }
+          annotations:
+            summary: "Anonymous request to the API server"
+            description: >-
+              kube-apiserver is open to the admin CIDR only
+              (infra/proxmox/firewall.tf). If this fires, either the firewall
+              rule changed or the request comes from inside the cluster.
+
+        # A rise in 403s: the first sign of reconnaissance behaviour.
+        # The threshold is a rate, not absolute — the odd 403 is normal (a
+        # controller asks for a resource that doesn't exist), a steady stream isn't.
+        # 0.2/s over a 1-minute window = more than 12, sustained for 10 minutes.
+        - alert: ForbiddenRequestSpike
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            responseStatus.code:=403
+            | rename user.username as user
+            | stats by (user) count() as events
+            | filter events:>12
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.user }} keeps making forbidden requests"
+            description: >-
+              More than 0.2 403s per second for 10 minutes. A misconfigured
+              controller or a permission scan. Both need a look.
+
+    # ── Is auditing itself working ─────────────────────────────────────────
+    # This is the most important alert. The others say "something happened";
+    # this one says "you can't see anything anymore". If the audit log stops
+    # silently, every alert above goes silent too — and there's no other way
+    # to notice.
+    #
+    # Its own group with a 1-hour window: a normal cluster writes hundreds of
+    # audit events an hour (controllers reading Secrets, leases, writes), so
+    # ZERO in an hour means the pipeline broke. Causes, in order: the API server
+    # lost its audit flags (no file), the audit-log pod isn't running on the
+    # control plane, vlagent isn't shipping, or VictoriaLogs is down.
+    - name: platform-lab.audit-health
+      type: vlogs
+      interval: 1h
+      rules:
+        - alert: AuditLogNotFlowing
+          expr: >-
+            {kubernetes.pod_namespace="monitoring", kubernetes.container_name="audit-log"}
+            | stats count() as events
+            | filter events:=0
+          labels: { severity: critical }
+          annotations:
+            summary: "The audit log has not reached VictoriaLogs for an hour"
+            description: >-
+              In order: is /var/log/kubernetes/audit/audit.log growing on the
+              control plane; is `kubectl -n monitoring get pods -l
+              app.kubernetes.io/name=audit-log` running; are vlagent and
+              vlsingle up.
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/audit-alert.md"

@@ -1,0 +1,137 @@
+# ----------------------------------------------------------------------------
+# ArgoCD install — upstream manifest, pinned, trimmed for a small cluster
+#
+# The only thing installed by hand (infra/capi/platform.sh); ArgoCD then manages
+# everything else from Git. The version is pinned HERE, in the URL — bump it
+# here only.
+#
+# Trimmed (ADR-0014):
+#   dex-server               SSO. Login is the local admin over the tailnet.
+#   notifications-controller No notification targets configured.
+#   GOMEMLIMIT + limits      every component is Go; without a ceiling the GC
+#                            lets the heap grow with the node's free memory.
+#                            RULE: GOMEMLIMIT = ~75% of the container limit AND
+#                            >= 1.5x the measured live use. A soft limit BELOW live
+#                            use makes the GC run back-to-back: the controller sat at
+#                            200 MiB with ~250 MiB live and burnt 1-2 cores doing nothing
+#                            (measured 2026-10, ADR-0015). Measured peaks: controller
+#                            310, repo-server 134, server 108, appset 28 MiB.
+#   fewer processors         20 status / 10 operation workers is sized for
+#                            hundreds of apps; we have ~20. Each worker holds
+#                            manifests in memory while it runs.
+# Kept: applicationset-controller — the tenant chart and PR previews use it.
+# ----------------------------------------------------------------------------
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: argocd
+resources:
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.5.3/manifests/install.yaml
+
+patches:
+  # ── Removed components ──────────────────────────────────────────────────
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-dex-server }
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: { name: argocd-dex-server }
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-notifications-controller }
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: { name: argocd-notifications-controller-metrics }
+
+  # ── Worker counts ───────────────────────────────────────────────────────
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: argocd-cmd-params-cm }
+      data:
+        controller.status.processors: "5"
+        controller.operation.processors: "3"
+        # At most 2 manifest renders (helm/kustomize) at once: each one is a
+        # child process, and a sync of all apps at start-up would otherwise
+        # run ~20 in parallel and spike the repo-server far above its idle use.
+        reposerver.parallelism.limit: "2"
+        # TLS is terminated by the Tailscale proxy in front of argocd-server
+        # (platform/tailscale/tailnet-ingress.yaml), which talks to it over plain HTTP.
+        # Without this, argocd-server answers every plain-HTTP request with a redirect to
+        # https://<same host>/ — and the proxy sends the redirected request over HTTP again:
+        # an endless 307 loop ("too many redirects" in the browser). The hop proxy -> pod stays
+        # inside the cluster; the only way in from outside is the tailnet.
+        server.insecure: "true"
+
+  # ── Memory ceilings ─────────────────────────────────────────────────────
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata: { name: argocd-application-controller }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: argocd-application-controller
+                env: [{ name: GOMEMLIMIT, value: 576MiB }]
+                resources:
+                  requests: { cpu: 50m, memory: 256Mi }
+                  limits: { memory: 768Mi }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-repo-server }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: argocd-repo-server
+                env: [{ name: GOMEMLIMIT, value: 288MiB }]
+                resources:
+                  requests: { cpu: 20m, memory: 96Mi }
+                  limits: { memory: 384Mi }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-server }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: argocd-server
+                env: [{ name: GOMEMLIMIT, value: 192MiB }]
+                resources:
+                  requests: { cpu: 10m, memory: 48Mi }
+                  limits: { memory: 256Mi }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-applicationset-controller }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: argocd-applicationset-controller
+                env: [{ name: GOMEMLIMIT, value: 96MiB }]
+                resources:
+                  requests: { cpu: 10m, memory: 32Mi }
+                  limits: { memory: 128Mi }
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: argocd-redis }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: redis
+                resources:
+                  requests: { cpu: 10m, memory: 16Mi }
+                  limits: { memory: 64Mi }

@@ -1,0 +1,67 @@
+# ----------------------------------------------------------------------------
+# API server audit log → VictoriaLogs
+#
+# vlagent (platform/monitoring/values.yaml) collects CONTAINER logs. The audit
+# log isn't one: k3s runs the API server in its own process and writes the log
+# to a file on the control plane (/var/log/kubernetes/audit/audit.log,
+# infra/capi/cluster.yaml). Promtail used to tail that file directly.
+#
+# The cheapest bridge: one tiny container that `tail`s the file to its stdout.
+# From there it IS a container log — vlagent ships it like any other, and
+# the audit alerts (platform/monitoring/audit-rules.yaml) query it with LogsQL.
+# Cost: a busybox process, ~1 MB.
+#
+# `-n 0`: start at the END of the file. After a restart the lines written in
+# between are lost (seconds); replaying from the start would instead re-send
+# up to 100 MB and re-fire every audit alert of the past days.
+#
+# AuditLogNotFlowing (audit-rules.yaml) notices if this pod stops.
+# ----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: audit-log
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: audit-log
+    app.kubernetes.io/part-of: platform-lab
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: audit-log
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: audit-log
+        app.kubernetes.io/part-of: platform-lab
+    spec:
+      # The file exists only where the API server runs.
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      tolerations:
+        - operator: Exists
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: audit-log
+          image: docker.io/library/busybox:1.37.0
+          command: ["tail", "-n", "0", "-F", "/var/log/kubernetes/audit/audit.log"]
+          securityContext:
+            # The API server creates the file root:root 0600. Root can read it
+            # without any capability; everything else is taken away.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 5m, memory: 4Mi }
+            limits: { memory: 32Mi }
+          volumeMounts:
+            - name: audit
+              mountPath: /var/log/kubernetes/audit
+              readOnly: true
+      volumes:
+        - name: audit
+          hostPath:
+            path: /var/log/kubernetes/audit
+            type: DirectoryOrCreate

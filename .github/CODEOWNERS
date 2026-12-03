@@ -1,0 +1,12 @@
+# Default owner.
+*                       @your-github-user
+
+# Platform layer and infrastructure: no change goes in without review.
+/infra/                 @your-github-user
+/platform/              @your-github-user
+/k8s/chart/             @your-github-user
+/k8s/namespaces/        @your-github-user
+
+# Security and capacity documents make claims; they must not change unverified.
+/docs/capacity.md       @your-github-user
+/docs/postmortems/      @your-github-user

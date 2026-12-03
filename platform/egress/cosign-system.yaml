@@ -1,0 +1,38 @@
+# sigstore policy-controller: verifies image signatures. Needs the registry (digests) and Sigstore
+# (TUF root, Fulcio, Rekor) over HTTPS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: cosign-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS: cluster CoreDNS (kube-system). Without it nothing resolves — the classic egress outage.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # kube-apiserver. Policies see the address AFTER kube-proxy's DNAT (node IP :6443); the
+    # ClusterIP entry covers CNIs that evaluate before it.
+    - to:
+        - ipBlock: { cidr: 10.10.1.0/24 }
+      ports:
+        - { protocol: TCP, port: 6443 }
+    - to:
+        - ipBlock: { cidr: 10.96.0.1/32 }
+      ports:
+        - { protocol: TCP, port: 443 }
+    # Its own namespace (components talking to each other).
+    - to:
+        - podSelector: {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # The internet, NOT the private networks: VPC, pods, services, home LAN, tailnet.
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+      ports:
+        - { protocol: TCP, port: 443 }

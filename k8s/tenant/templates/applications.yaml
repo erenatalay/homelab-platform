@@ -1,0 +1,83 @@
+{{- if not .Values.namespacesOnly }}
+{{- $root := . -}}
+# ----------------------------------------------------------------------------
+# ArgoCD Applications per service × environment
+#
+# These used to be hand-written files: 2 services × 3 environments = 6 files,
+# and adding a service meant copying 3 more. With copied files it's only a
+# matter of time before one is forgotten or they drift apart.
+#
+# Now they're generated from a single source. New service = one line in the
+# `services` list; new environment = one block under `environments`.
+# ----------------------------------------------------------------------------
+{{- range $svc := .Values.services }}
+{{- range $env, $cfg := $root.Values.environments }}
+{{- /* A service may run in only some environments (`environments: [dev]`); default: all of them. */}}
+{{- if or (not $svc.environments) (has $env $svc.environments) }}
+{{- $ns := include "tenant.namespace" (dict "project" $root.Values.project "env" $env) }}
+{{- /* An environment may track its own branch (e.g. staging → test); otherwise the default. */}}
+{{- $rev := $cfg.targetRevision | default $root.Values.targetRevision }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ printf "%s-%s-%s" $root.Values.project $svc.name $env }}
+  namespace: argocd
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+    platform-lab.io/service: {{ $svc.name }}
+    platform-lab.io/env: {{ $env }}
+spec:
+  project: {{ $root.Values.project }}
+
+  sources:
+    - repoURL: {{ $root.Values.repoURL | quote }}
+      targetRevision: {{ $rev | quote }}
+      path: {{ $root.Values.chartPath }}
+      helm:
+        releaseName: {{ $svc.name }}
+        # Shared chart, values specific to service + environment. The values
+        # live outside the chart (in the projects directory), so they're
+        # referenced as a separate source.
+        valueFiles:
+          - {{ printf "$values/projects/%s/envs/%s/%s.yaml" $root.Values.project $svc.name $env }}
+        # Pass the project name from one place: not repeated in every env
+        # file where one could be forgotten.
+        parameters:
+          - name: partOf
+            value: {{ $root.Values.project | quote }}
+          # The priority class comes from the environment's tier, NOT from the
+          # values file: the nonprod namespace's quota already rejects any other
+          # class (namespaces.yaml); here only the correct one is written.
+          - name: priorityClassName
+            value: {{ printf "platform-%s" ($cfg.tier | default "nonprod") | quote }}
+    - repoURL: {{ $root.Values.repoURL | quote }}
+      targetRevision: {{ $rev | quote }}
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ $ns }}
+
+  syncPolicy:
+    {{- if $cfg.autoSync }}
+    automated:
+      prune: true
+      selfHeal: true
+    {{- else }}
+    # NO automatic sync. A wrong commit must not spread to this environment
+    # within seconds; a human starts the sync. No selfHeal either — so an
+    # emergency `rollout undo` isn't rewound.
+    {{- end }}
+    syncOptions:
+      # CreateNamespace deliberately absent: this chart creates the namespace
+      # together with the PSA labels, quota and LimitRange. A namespace created
+      # by ArgoCD would carry none of them.
+      - ServerSideApply=true
+
+  revisionHistoryLimit: 10
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- end }}

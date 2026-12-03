@@ -1,0 +1,61 @@
+{{- if not .Values.namespacesOnly }}
+{{- $root := . -}}
+# ----------------------------------------------------------------------------
+# The project team's permissions
+#
+# The roles (developer-view, developer-edit, oncall) are CLUSTER-SCOPED and
+# defined in the platform layer (platform/rbac/roles.yaml). The job here is
+# binding those roles to THIS PROJECT's namespaces.
+#
+# The split matters: what a role can do is defined in one place and is the
+# same across projects; who has that role where is project-specific.
+# Redefining the role per project would mean permissions drifting apart over time.
+#
+# A person in the `<team>-developer` group can do nothing in ANOTHER project's
+# namespaces — that's the whole point on a multi-project cluster.
+# ----------------------------------------------------------------------------
+{{- range $env, $cfg := .Values.environments }}
+{{- $ns := include "tenant.namespace" (dict "project" $root.Values.project "env" $env) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $root.Values.owner.team }}-view
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer-view
+subjects:
+  - kind: Group
+    name: {{ printf "%s-developer" $root.Values.owner.team }}
+    apiGroup: rbac.authorization.k8s.io
+{{- if $cfg.allowEdit | default (ne $env "prod") }}
+---
+# Edit permission. NOT granted in prod by default: the only write path there is
+# Git and ArgoCD (ADR-0001). ArgoCD's `selfHeal` reverts changes made with
+# `kubectl edit` anyway — granting it would only grant the right to make a
+# change that gets reverted.
+#
+# A project that deliberately wants it sets `allowEdit: true` in the environment settings.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $root.Values.owner.team }}-edit
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer-edit
+subjects:
+  - kind: Group
+    name: {{ printf "%s-developer" $root.Values.owner.team }}
+    apiGroup: rbac.authorization.k8s.io
+{{- end }}
+{{- end }}
+
+{{- end }}

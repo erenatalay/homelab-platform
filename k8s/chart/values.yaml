@@ -1,0 +1,237 @@
+# Defaults. Service + environment files
+# (projects/<project>/envs/<service>/<env>.yaml)
+# override these. Every value here should be a "sensible production default".
+
+# Service name — determines all resource names and labels. Required.
+name: ""
+
+image:
+  repository: ""
+  # tag empty: CI writes it to the environment file. If empty, Chart.appVersion is used.
+  tag: ""
+  # sha256 digest of `tag`, written by CI next to it (ci.yml / promote.yml). Optional for the
+  # chart, REQUIRED in signature-verified namespaces in practice (see service.image).
+  digest: ""
+  pullPolicy: IfNotPresent
+  # GHCR packages are private, so the kubelet needs credentials to pull. The Secret holds a
+  # read:packages token and is NOT in Git: `make ghcr-secret` writes it into every project
+  # namespace (infra/capi/ghcr-secret.sh). Without it pods stop at ImagePullBackOff (401).
+  pullSecrets: [ghcr-pull]
+
+# Which project it belongs to. The tenant chart passes it via the Application
+# (k8s/tenant/templates/applications.yaml); no need to set it by hand.
+partOf: platform-lab
+
+replicaCount: 2
+containerPort: 3000
+
+# Probe paths live in values so they can vary per service.
+probes:
+  liveness: /healthz
+  readiness: /readyz
+
+# Must match the numeric USER in the image (app/*/Dockerfile).
+podSecurity:
+  uid: 10001
+  gid: 10001
+
+# Deployment update strategy. Empty = Kubernetes default (RollingUpdate).
+# A single-replica service writing to a ReadWriteOnce PVC needs `Recreate`: during a
+# rolling update the new pod can't attach the volume while the old one holds it.
+strategy: {}
+
+# Extra writable directories (emptyDir) on top of /tmp, since the root filesystem is read-only.
+writablePaths: []
+
+# --- Resources ---
+# CPU has a request, NO LIMIT. CPU limits are enforced via CFS quota; a container
+# can be throttled even below its limit, and single-threaded Node.js p99 latency
+# suffers. A memory limit is MANDATORY — it's an incompressible resource.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 256Mi
+
+# Required node placement per environment. If empty, the pod may use every
+# eligible node; feature/test are bound to nodes labelled nonprod.
+scheduling:
+  requiredNodeLabels: {}
+
+# The tenant chart fills this from the environment's tier (platform-prod /
+# platform-nonprod). Not set by hand; rationale in platform/autoscaling/.
+priorityClassName: ""
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  # CPU ONLY. Memory is a trap on Node.js: V8 doesn't give heap back, usage stays
+  # high, HPA scales up but never scales down.
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  enabled: true
+  # maxUnavailable (not minAvailable): the replica count changes with HPA.
+  # A fixed minAvailable blocks node drains forever once replicas drop to it.
+  maxUnavailable: 1
+
+ingress:
+  # OFF by default. Exposing a service should be a conscious decision, not
+  # something left open because it was forgotten. Off for backend, on for web.
+  enabled: false
+  # Traefik, packaged with k3s (ADR-0014). The limits below are rendered as
+  # Traefik Middlewares next to the Ingress (templates/ingress.yaml).
+  className: traefik
+  host: ""
+  # true: exposed only on the tailnet via the Tailscale operator (className: tailscale).
+  # `host` is then the MagicDNS machine name, not an FQDN.
+  tailnet: false
+
+  tls:
+    # ON by default: serving plain HTTP should be a conscious decision,
+    # not a forgotten default.
+    enabled: true
+    # Use letsencrypt-staging while experimenting: the production issuer has a
+    # weekly certificate limit that runs out after a few attempts.
+    issuer: letsencrypt-prod
+
+  rateLimit:
+    enabled: true
+    # Requests per second per real client IP. At the 1M/hour target
+    # (~280 req/s total), a single client exceeding 20 req/s isn't legitimate
+    # usage — it's either a bot or a broken client.
+    rps: 20
+    # Tolerance for sudden spikes: can accumulate rps × multiplier.
+    burstMultiplier: 5
+    # Concurrent requests in flight from the same IP.
+    connections: 20
+
+  # A SECOND Ingress through the load balancer (Traefik), next to the one above. For traffic that
+  # does not come over the tailnet, e.g. the Cloudflare tunnel. templates/ingress-public.yaml.
+  public:
+    enabled: false
+    className: traefik
+    # Empty = every host (the quick tunnel's name is random). Set it with a real domain.
+    host: ""
+    rateLimit:
+      enabled: true
+      rps: 20
+      burstMultiplier: 5
+      connections: 20
+      # Header carrying the real client address. Cloudflare sets CF-Connecting-IP.
+      sourceHeader: Cf-Connecting-Ip
+
+  # Largest request body accepted; bigger uploads get 413 before reaching the app.
+  # Traefik has no limit by default — unbounded uploads are a cheap way to fill memory.
+  maxBodyMiB: 8
+
+  annotations: {}
+
+serviceMonitor:
+  enabled: true
+  interval: 15s
+  path: /metrics
+  # Only label-matching for Prometheus Operator setups; the VictoriaMetrics
+  # operator here picks up every ServiceMonitor regardless.
+  releaseLabel: kube-prometheus-stack
+
+networkPolicy:
+  enabled: true
+  # The ingress controller may connect: Traefik's pods in kube-system — only
+  # those, not the whole namespace (kube-system also runs kube-vip, CoreDNS, …).
+  allowIngressController: true
+  # EVERY pod in these namespaces may connect (metrics scraping).
+  allowedNamespaces:
+    - monitoring
+  # In the same namespace, only pods carrying these labels may connect.
+  # For backend: only web. So another workload that sneaks into the namespace
+  # can't talk to backend directly.
+  allowedPodLabels: []
+
+  # ── Egress restriction ────────────────────────────────────────────────
+  # OFF by default, deliberately. Restricting egress breaks things more easily
+  # than ingress: forget DNS and everything stops with a "connection timeout",
+  # and finding the cause takes half a day.
+  #
+  # Very valuable once on: it blocks post-breach data exfiltration and a
+  # compromised pod connecting out.
+  egress:
+    enabled: false
+    # DNS is always needed — without it no name resolves.
+    allowDNS: true
+    # Allow egress to these labels in the same namespace (e.g. web → backend).
+    allowedPodLabels: []
+    # Egress to other namespaces (e.g. the monitoring collector).
+    # CAUTION: with monitoring on, if `monitoring` isn't added here spans are
+    # dropped silently — the app raises no error, traces just never show up.
+    allowedNamespaces: []
+    # CIDR-based allow (database, external API). If empty, no egress outside the cluster.
+    allowedCIDRs: []
+
+service:
+  port: 80
+
+# Persistent storage for single-replica services that produce files. The API
+# keeps uploaded media here; web stays stateless.
+persistence:
+  enabled: false
+  mountPath: /data
+  size: 20Gi
+  storageClass: proxmox-disk
+  accessModes: [ReadWriteOnce]
+
+# Plain settings that vary per environment → ConfigMap
+config: {}
+
+# Values not written to Git. The Secret is created beforehand; the chart only
+# wires its keys into the pod environment.
+secretEnv: []
+# - name: GUEST_COOKIE_SECRET
+#   secretName: hello-secrets
+#   key: guest-cookie-secret
+#   optional: true   # pod starts even if the Secret/key doesn't exist yet (the app must cope)
+
+# --- Database ---
+database:
+  # Enabled for backend only. web has NO direct database access: the data layer has a single
+  # entry point, and that's backend.
+  enabled: false
+
+  # Name of the CNPG Cluster (tenant.yaml → database.name). Required when enabled; the rest is
+  # derived from it, so the shared chart holds no project's names:
+  #   secret   <cluster>-app   generated by CNPG (username + password; never in Git)
+  #   host     <cluster>-rw    the primary, directly. NO pooler (PgBouncer): replicas × poolMax
+  #                            stays far below the database's max_connections (ADR-0023)
+  cluster: ""
+  # Optional overrides of the derived names.
+  secretName: ""
+  host: ""
+  port: 5432
+  # Database name. Empty = the project name (`partOf`), matching the tenant chart's default.
+  name: ""
+
+  # Optional search_path (PGOPTIONS). Unused: every environment has its own database.
+  schema: ""
+
+  # Connections per pod. replicas × this must stay below the database's max_connections (30).
+  poolMax: 5
+
+  # Schema migrations: an init container runs `prisma migrate deploy` before each app start
+  # (templates/_podspec.tpl). Not a PreSync Job: on the very first sync the database doesn't exist
+  # yet, and the init container simply waits for it. The image must contain prisma/ and the CLI.
+  migrate:
+    enabled: true
+    # Name of the first migration (e.g. 20261019000000_init) when the database ALREADY has its tables
+    # from before Prisma: it is then recorded as applied instead of run. Leave empty otherwise.
+    baseline: ""
+    # Measured peak ~200 MB; it lasts about a second.
+    resources:
+      requests: { cpu: 50m, memory: 192Mi }
+      limits: { memory: 320Mi }
+
+# preStop delay. Must be SMALLER than terminationGracePeriodSeconds:
+# the grace period covers preStop plus the app's shutdown together.
+preStopSeconds: 5
+terminationGracePeriodSeconds: 30

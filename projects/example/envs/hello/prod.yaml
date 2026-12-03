@@ -1,0 +1,49 @@
+# app/example/hello in PROD (ADR-0027). Same shape as dev.yaml; the differences are commented.
+name: hello
+image:
+  repository: ghcr.io/your-github-user/homelab-platform/hello
+  # Updated AUTOMATICALLY by CI (ci.yml, push to main); do not edit by hand. Roll back with
+  # Actions → promote → an earlier version.
+  tag: ""
+  digest: ""
+
+# Stateless, so it scales out freely: 2 replicas always (a node drain or a rollout never takes it
+# down), up to 4 on CPU. When 4 no longer fit, cluster-autoscaler adds a worker (ADR-0029).
+replicaCount: 2
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  # Percent of the CPU REQUEST below.
+  targetCPUUtilizationPercentage: 70
+pdb: { enabled: true, maxUnavailable: 1 }  # at least one replica stays up during a node drain
+serviceMonitor: { enabled: false }
+
+resources:
+  requests: { cpu: 50m, memory: 32Mi }
+  limits: { memory: 128Mi }
+
+containerPort: 8080
+
+# No `scheduling.requiredNodeLabels` (dev pins itself to nonprod nodes): prod may run on any node.
+
+# Tailnet address: https://hello.<tailnet>.ts.net. The public one (https://<your domain>) is the
+# Cloudflare tunnel (platform/public-tunnel, ADR-0028), which reaches the Service directly.
+ingress:
+  enabled: true
+  className: tailscale
+  tailnet: true
+  host: hello
+
+networkPolicy:
+  allowedNamespaces:
+    - monitoring
+    - tailscale
+    # cloudflared (the public entry, ADR-0028) connects to the Service from here.
+    - public-tunnel
+  rateLimit: { enabled: false }
+  egress:
+    enabled: true
+
+config:
+  GREETING: "Hello from prod"

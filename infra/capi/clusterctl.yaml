@@ -1,0 +1,13 @@
+# clusterctl configuration (bootstrap.sh passes it with --config).
+#
+# The k3s providers are declared explicitly instead of relying on clusterctl's
+# built-in provider list, so the URL clusterctl downloads from is readable here.
+# The version is chosen in bootstrap.sh (CAPI_K3S_VERSION); `{version}`-less
+# "latest" URLs are only used to discover releases.
+providers:
+  - name: k3s
+    url: https://github.com/k3s-io/cluster-api-k3s/releases/latest/bootstrap-components.yaml
+    type: BootstrapProvider
+  - name: k3s
+    url: https://github.com/k3s-io/cluster-api-k3s/releases/latest/control-plane-components.yaml
+    type: ControlPlaneProvider

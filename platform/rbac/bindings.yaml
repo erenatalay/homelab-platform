@@ -1,0 +1,67 @@
+# ----------------------------------------------------------------------------
+# Bindings — the same roles, different scope per environment
+#
+# The table is in the README. Summary: edit in dev, edit in test,
+# read-only in prod. The only thing writing to prod is ArgoCD.
+# ----------------------------------------------------------------------------
+
+# ── Project teams are NOT HERE ──────────────────────────────────────────────
+# Binding `<team>-developer` groups to project namespaces is the tenant
+# chart's job (k8s/tenant/templates/rbac.yaml). Reason: if every new project
+# required editing this file, adding a project would mean touching the
+# platform layer — and a forgotten binding would come back as "why can't I
+# see it".
+#
+# What stays here is CLUSTER-WIDE and project-independent: on-call and the
+# platform admin.
+
+# ── on-call: can intervene in all three environments ────────────────────────
+# A ClusterRoleBinding is used because during an incident you can't know in
+# advance which namespace it's in; node operations are cluster-scoped anyway.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oncall
+  annotations:
+    # This permission is broad. Its use should be tracked via the audit log:
+    #   kubectl get events -A --field-selector reason=Exec
+    # In a real organisation the API server's audit log is used for this.
+    platform-lab/review: "review quarterly"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: oncall
+subjects:
+  - kind: Group
+    name: oncall
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oncall-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer-view
+subjects:
+  - kind: Group
+    name: oncall
+    apiGroup: rbac.authorization.k8s.io
+---
+# ── platform-admin ──────────────────────────────────────────────────────────
+# Kubernetes' built-in `cluster-admin` role. We don't write our own:
+# listing "full access" by hand silently falls short when a new API group
+# is added.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: platform-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: Group
+    name: platform-admin
+    apiGroup: rbac.authorization.k8s.io

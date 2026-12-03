@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: policies
+  namespace: argocd
+  annotations:
+    # ValidatingAdmissionPolicies: built into the API server, no CRDs or controller to wait for.
+    argocd.argoproj.io/sync-wave: "-17"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/policy
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [ServerSideApply=true]

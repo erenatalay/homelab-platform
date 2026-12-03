@@ -1,0 +1,34 @@
+# ----------------------------------------------------------------------------
+# The answer to "who wins when the node is full?" lives here.
+#
+# ADR-0015 removed node autoscaling and ADR-0029 brought it back for the PROD worker pool:
+# the cluster-autoscaler treats priority below -10 as "expendable", so a platform-nonprod
+# pod (-100) that is Pending never makes it open a node — only prod pods (1000) can.
+# On the control plane (one node, dev + platform) the classes decide who gets the room.
+#
+#   platform-prod     1000  → if the node is full it PREEMPTS nonprod pods
+#   platform-nonprod  -100  → runs while there is room, otherwise waits —
+#                             prod always wins, nonprod can never take prod's place
+#
+# The tenant chart decides which namespace may use which
+# (k8s/tenant/templates/namespaces.yaml: tier + ResourceQuota scopeSelector).
+# ----------------------------------------------------------------------------
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-prod
+value: 1000
+preemptionPolicy: PreemptLowerPriority
+globalDefault: false
+description: "prod workloads - preempt nonprod pods when there is no room"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-nonprod
+value: -100
+# Can't preempt other pods: feature/test load must not kill anything on the
+# same node (system components included) to make room for itself.
+preemptionPolicy: Never
+globalDefault: false
+description: "feature/test workloads - expendable, cannot trigger new nodes"

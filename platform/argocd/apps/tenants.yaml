@@ -1,0 +1,65 @@
+# ----------------------------------------------------------------------------
+# Projects — each one a "tenant"
+#
+# Every directory under `projects/` is a project. This ApplicationSet finds
+# them and applies the tenant chart for each; the chart in turn produces the
+# project's namespaces, quotas, permissions, ArgoCD Applications and
+# (if any) database.
+#
+# Adding a project = creating a `projects/<name>/` directory. No need to touch
+# this file, the platform layer or anything else — if it were needed, every
+# new project would be a checklist of steps that could be forgotten.
+#
+# The generator is deliberately the simplest: `directories`. Expanding the
+# service × environment combination here with matrix/merge generators was
+# possible, but that logic CAN'T BE VERIFIED LOCALLY. A Helm loop produces the
+# combination — its output can be seen with `helm template` and run through
+# kubeconform (`make tenant-check`).
+# ----------------------------------------------------------------------------
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenants
+  namespace: argocd
+spec:
+  # When a project directory is deleted, delete its Application too. Otherwise
+  # the removed project lives on in the cluster as orphaned resources.
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+
+  generators:
+    - git:
+        repoURL: https://github.com/your-github-user/homelab-platform.git
+        revision: main
+        directories:
+          - path: projects/*
+
+  template:
+    metadata:
+      name: "tenant-{{path.basename}}"
+    spec:
+      # `platform` project: the tenant chart produces CLUSTER-SCOPED resources
+      # like Namespace, AppProject and ClusterRole bindings. The project's own
+      # AppProject can't write those — and shouldn't.
+      project: platform
+      sources:
+        - repoURL: https://github.com/your-github-user/homelab-platform.git
+          targetRevision: main
+          path: k8s/tenant
+          helm:
+            releaseName: "{{path.basename}}"
+            valueFiles:
+              - "$values/projects/{{path.basename}}/tenant.yaml"
+        - repoURL: https://github.com/your-github-user/homelab-platform.git
+          targetRevision: main
+          ref: values
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: argocd
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        # The databases need the operator's CRDs; on the very first sync both install in parallel.
+        retry:
+          limit: 10
+          backoff: { duration: 30s, factor: 2, maxDuration: 5m }
+        syncOptions: [ServerSideApply=true]

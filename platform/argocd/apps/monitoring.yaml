@@ -1,0 +1,47 @@
+# Metrics, logs and alerting: VictoriaMetrics k8s stack (ADR-0014).
+# Values and the per-component memory budget: platform/monitoring/values.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  annotations:
+    # Before monitoring-rules / logging: they create objects (VMRule, the
+    # converted PrometheusRule) whose CRDs this chart installs.
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://victoriametrics.github.io/helm-charts
+      chart: victoria-metrics-k8s-stack
+      # The version is PINNED. "*" or a floating version breaks GitOps: the same
+      # commit produces different results at different times, and "it worked
+      # yesterday" can't be answered.
+      targetRevision: 0.95.0
+      helm:
+        valueFiles:
+          - $values/platform/monitoring/values.yaml
+    - repoURL: https://github.com/your-github-user/homelab-platform.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  # Grafana runs at 0 replicas and `make grafana` scales it up on demand;
+  # without this, selfHeal would scale it straight back down.
+  # The operator is listed too so the metrics/logs stack can be put to sleep
+  # (`make monitoring STOP=1`, frees ~1 GB): vmsingle/vmagent/vlsingle/vmalert are
+  # created by the operator, which restores them as soon as it runs, so it has to
+  # be at 0 first — and selfHeal would otherwise scale it back up within seconds.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      name: monitoring-grafana
+      jsonPointers: [/spec/replicas]
+    - group: apps
+      kind: Deployment
+      name: monitoring-victoria-metrics-operator
+      jsonPointers: [/spec/replicas]
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true, ServerSideApply=true, RespectIgnoreDifferences=true]

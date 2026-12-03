@@ -1,0 +1,10 @@
+apiVersion: v2
+name: service
+description: Shared chart for the HTTP services on this platform (web, backend)
+type: application
+
+# One chart, two services. A chart per service would mean maintaining the same
+# probe/HPA/PDB logic in two places; one gets fixed, the other forgotten.
+# Everything service-specific comes from values.
+version: 0.2.0
+appVersion: "1.0.100"

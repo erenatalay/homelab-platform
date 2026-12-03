@@ -1,0 +1,30 @@
+# NOT ACTIVE. Move this file to platform/argocd/apps/cilium.yaml ONLY AFTER the in-place migration
+# (docs/runbooks/cni-migration.md, section "Hand it to ArgoCD"). Moved earlier, ArgoCD would install Cilium
+# on a cluster that still runs flannel and cut the network under its own feet.
+#
+# After the migration ArgoCD only keeps the HelmChart object in line with Git (value changes roll out
+# through k3s's helm-controller). No `prune`: deleting the HelmChart object uninstalls the CNI, and
+# nothing that removes the network should ever be one stray commit away.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cilium
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-25"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/cilium
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  ignoreDifferences:
+    - group: helm.cattle.io
+      kind: HelmChart
+      jsonPointers: [/status]
+  syncPolicy:
+    automated: { selfHeal: true }
+    syncOptions: [ServerSideApply=true]

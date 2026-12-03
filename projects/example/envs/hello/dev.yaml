@@ -1,0 +1,45 @@
+# app/example/hello in DEV.
+name: hello
+image:
+  repository: ghcr.io/your-github-user/homelab-platform/hello
+  # Updated AUTOMATICALLY by CI (ci.yml, push to the `dev` branch — dev reads this file from that
+  # branch, ADR-0027); do not edit by hand. Empty until the first build: the pod waits in
+  # ImagePullBackOff for a few minutes, which is expected.
+  tag: ""
+  digest: ""
+
+replicaCount: 1
+autoscaling: { enabled: false }    # in dev, scaling produces nothing but noise
+pdb: { enabled: false }            # with a single replica a PDB blocks node drains
+serviceMonitor: { enabled: false } # no /metrics
+
+resources:
+  requests: { cpu: 10m, memory: 32Mi }
+  limits: { memory: 128Mi }
+
+containerPort: 8080
+
+scheduling:
+  requiredNodeLabels:
+    platform-lab.io/nonprod: "true"
+
+# dev is reachable ONLY over the VPN: https://hello-dev.<tailnet>.ts.net (Tailscale operator).
+# Never add `public-tunnel` to allowedNamespaces or enable `ingress.public` here: that is how dev
+# would become public.
+ingress:
+  enabled: true
+  className: tailscale
+  tailnet: true
+  host: hello-dev
+
+networkPolicy:
+  allowedNamespaces:
+    - monitoring
+    - tailscale
+  rateLimit: { enabled: false }
+  # Default-deny egress (ADR-0024): the app calls nothing, so only DNS leaves the pod.
+  egress:
+    enabled: true
+
+config:
+  GREETING: "Hello from dev"

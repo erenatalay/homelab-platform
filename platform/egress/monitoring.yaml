@@ -1,0 +1,33 @@
+# VictoriaMetrics/Logs stack: scrapes pods in every namespace and the node (kubelet, node-exporter,
+# apiserver), all of which live in the pod network or the VPC. Blocks the home LAN and the tailnet;
+# HTTPS out stays open for alert receivers (Slack/PagerDuty) once they are wired.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS: cluster CoreDNS (kube-system). Without it nothing resolves — the classic egress outage.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Its own namespace (components talking to each other).
+    - to:
+        - podSelector: {}
+    - to:
+        - namespaceSelector: {}
+    - to:
+        - ipBlock: { cidr: 10.10.1.0/24 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # The internet, NOT the private networks: VPC, pods, services, home LAN, tailnet.
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+      ports:
+        - { protocol: TCP, port: 443 }

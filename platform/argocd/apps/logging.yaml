@@ -1,0 +1,20 @@
+# Logging is part of the monitoring stack now (VictoriaLogs + vlagent,
+# platform/monitoring/values.yaml). What's left here is the one log vlagent
+# can't see on its own: the API server audit log (platform/logging/).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: logging
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/logging
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true]

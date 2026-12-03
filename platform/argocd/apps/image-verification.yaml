@@ -1,0 +1,47 @@
+# Sigstore policy-controller: verifies image signatures AT ADMISSION (ADR-0019).
+# promote.yml checks the signature before prod; this closes the remaining gap — an image applied
+# to the cluster by any other path (by hand, a tampered tag, a compromised Git commit pointing at
+# an unsigned digest) is rejected in every project namespace, dev included.
+#
+# Chosen over Kyverno verifyImages for the idle budget (ADR-0014): one ~50 MB webhook instead of
+# Kyverno's admission controller (~150–250 MB). The rules themselves: platform/image-policies.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: image-verification
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-16"
+spec:
+  project: platform
+  source:
+    repoURL: https://sigstore.github.io/helm-charts
+    chart: policy-controller
+    targetRevision: 0.10.8 # pinned version: "*" breaks GitOps
+    helm:
+      valuesObject:
+        webhook:
+          # Only namespaces labelled policy.sigstore.dev/include=true (the tenant chart labels
+          # every project namespace). Platform namespaces are not touched.
+          namespaceSelector:
+            matchExpressions:
+              - { key: policy.sigstore.dev/include, operator: In, values: ["true"] }
+          configData:
+            # An image no ClusterImagePolicy covers is ALLOWED with a warning, not denied: the
+            # policy is about OUR images; anything else is the registry allow-list's job
+            # (platform/policy restrict-registries).
+            no-match-policy: warn
+          # Fail closed: if the webhook is down, pods in project namespaces wait instead of
+          # starting unverified. After a node restart they start as soon as it is up.
+          failurePolicy: Fail
+          # One replica on one node: a PDB with minAvailable 1 would block every node drain.
+          podDisruptionBudget: { enabled: false }
+          resources:
+            requests: { cpu: 10m, memory: 48Mi }
+            limits: { memory: 192Mi }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cosign-system
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true, ServerSideApply=true]

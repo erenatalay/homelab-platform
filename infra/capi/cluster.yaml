@@ -1,0 +1,452 @@
+# ----------------------------------------------------------------------------
+# Cluster definition — Cluster API + CAPMOX + k3s (cluster-api-k3s)
+#
+# Control plane (ADR-0015):
+#   lab-control-plane  1   8 GB   takes workloads too (no taint), on the SSD
+#
+# The prod worker pool is NOT in this file: it lives in workers.yaml (ADR-0029), applied separately
+# with `make workers`, so that adding workers never touches the KThreesControlPlane below (editing
+# it rolls the control plane onto a second VM). The Proxmox host now has 28 GB, which is what made
+# ADR-0015's "single node" reasoning below obsolete for WORKERS; it still holds for the control
+# plane: one VM, SSD, no worker pool on the HDD.
+#
+# Original reasoning for a single node (host had 11.85 GB then).
+# Why a single node. The Proxmox host has 11.85 GB; Proxmox itself needs ~3 GB.
+# Splitting the rest into 4 + 2 + 2 GB VMs left the control plane (which must
+# hold the whole platform, ~2.5 GB) with nothing to spare, and each extra node
+# cost ~0.3 GB more (k3s agent + DaemonSets) for ~1.2 GB of usable room. One
+# 8 GB VM gives more usable memory than all three combined, immediately, with
+# no 3-4 minute wait for a worker to boot. Node autoscaling is therefore GONE:
+# no MachineDeployments, no cluster-autoscaler. Measurements behind this:
+# docs/adr/0015-single-node.md.
+#
+# The VM must keep ~1.4 GB free on the host: Proxmox's services (web UI/API,
+# firewall, Tailscale) fluctuate, and a host that runs out of memory kills the
+# VM — the whole cluster. With Ceph disabled (unused here) the host base is
+# ~2.4 GB; 8 GB is the ceiling. See docs/capacity.md.
+#
+# Disk: local-lvm = the SSD. etcd fsyncs on every write; on the HDD
+# (hdd-storage) that took tens of ms and put the node into an I/O-wait storm
+# (PSI full avg300 = 75%, 16k "apply request took too long" an hour, k3s
+# restarting 159 times). Never put the control plane on rotational disk.
+#
+# `${K3S_VERSION}` and `${VM_SSH_KEYS}` are filled in by envsubst in
+# bootstrap.sh; every other value is fixed and readable here.
+# ----------------------------------------------------------------------------
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: lab
+  namespace: cluster-lab
+  labels:
+    cluster.x-k8s.io/cluster-name: lab
+spec:
+  clusterNetwork:
+    pods:
+      # The k3s/CAPMOX sample defaults collide with nothing, but 192.168.0.0/16
+      # (Calico's default, the earlier setup) collided with the home network
+      # 192.168.1.0/24: pods couldn't reach LAN machines or Tailscale routes, and
+      # it only showed up as a "connection timeout". Set explicitly, mirrored in
+      # serverConfig below — the two MUST agree.
+      cidrBlocks: ["10.244.0.0/16"]
+    services:
+      cidrBlocks: ["10.96.0.0/12"]
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: ProxmoxCluster
+    name: lab
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KThreesControlPlane
+    name: lab-control-plane
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxCluster
+metadata:
+  name: lab
+  namespace: cluster-lab
+spec:
+  # Virtual IP held by kube-vip. OUTSIDE the node pool, in the same subnet.
+  controlPlaneEndpoint:
+    host: 10.10.1.5
+    port: 6443
+  # No DHCP on the SDN subnet (infra/proxmox/network.tf); the IPAM provider
+  # hands out addresses from this range.
+  #   .1        gateway
+  #   .5        kube-apiserver VIP (kube-vip, cp_enable)
+  #   .10-.30   nodes
+  #   .50       MinIO (placeholder)
+  #   .200      ingress VIP (kube-vip, svc_enable → Traefik)
+  ipv4Config:
+    addresses: ["10.10.1.10-10.10.1.30"]
+    prefix: 24
+    gateway: 10.10.1.1
+  dnsServers: ["1.1.1.1", "9.9.9.9"]
+  allowedNodes: ["pve"]
+  # The credentials Secret is created by bootstrap.sh; the token comes from
+  # Terraform (infra/proxmox/capmox.tf). Not in Git.
+  credentialsRef:
+    name: lab-proxmox-credentials
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KThreesControlPlane
+metadata:
+  name: lab-control-plane
+  namespace: cluster-lab
+spec:
+  # Single control plane: etcd lives in one place. A lab decision — three replicas don't fit in 12 GB.
+  # That's why there's NO MachineHealthCheck for the control plane: "repairing"
+  # the only replica means deleting and recreating it, i.e. losing the cluster.
+  # k3s takes an etcd snapshot every 12 h (/var/lib/rancher/k3s/server/db/snapshots).
+  replicas: 1
+  version: ${K3S_VERSION}
+  machineTemplate:
+    infrastructureRef:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+      kind: ProxmoxMachineTemplate
+      name: lab-control-plane
+  kthreesConfigSpec:
+    serverConfig:
+      clusterCidr: 10.244.0.0/16
+      serviceCidr: 10.96.0.0/12
+      # Must be inside serviceCidr; k3s' default (10.43.0.10) isn't.
+      clusterDNS: 10.96.0.10
+      # Off:
+      #   servicelb      kube-vip answers for LoadBalancer IPs instead (one VIP, no
+      #                  extra pod per node — MetalLB's job, at zero cost)
+      #   local-storage  volumes come from Proxmox CSI (platform/storage)
+      # Kept (they replace what we used to install ourselves):
+      #   traefik        ingress (ingress-nginx is end-of-life since March 2026);
+      #                  tuned via HelmChartConfig in platform/ingress
+      #   metrics-server HPA and `kubectl top`
+      #   coredns
+      disableComponents: [servicelb, local-storage]
+      # k3s' own cloud controller stays ON: with kubelet `--cloud-provider=external`
+      # (the provider's default) a node starts with the
+      # `node.cloudprovider.kubernetes.io/uninitialized` taint, and without a CCM
+      # nothing ever removes it — every node would be unschedulable.
+      disableCloudController: false
+      kubeAPIServerArg:
+        # PodNodeSelector: the nodeSelector in a namespace's annotation is forced
+        # onto EVERY pod in that namespace; conflicting pods are rejected. This way
+        # feature/test staying on nonprod nodes depends on the platform
+        # (k8s/tenant namespaces), not on the app's values file.
+        - enable-admission-plugins=NodeRestriction,PodNodeSelector
+        # Audit log (ADR-0010). The API server runs inside the k3s process, so
+        # these are plain host paths — no static-pod volume mounts as with kubeadm.
+        # platform/logging reads this file from the control plane node.
+        - audit-policy-file=/etc/rancher/k3s/audit-policy.yaml
+        - audit-log-path=/var/log/kubernetes/audit/audit.log
+        - audit-log-maxage=30
+        - audit-log-maxbackup=10
+        - audit-log-maxsize=100
+    agentConfig:
+      # Binary + images are baked into the template (build-template.sh).
+      airGapped: true
+      nodeName: "{{ ds.meta_data.local_hostname }}"
+      # NO taint: the control plane takes workloads. While workers are off, it's
+      # the cluster's only node.
+      nodeLabels:
+        - platform-lab.io/nonprod=true
+        - topology.kubernetes.io/region=lab
+        - topology.kubernetes.io/zone=pve
+      kubeletArgs:
+        # cluster-autoscaler matches Nodes to Machines by this ID.
+        - "provider-id=proxmox://{{ ds.meta_data.instance_id }}"
+        # The k3s server process (API server, etcd, controllers) is NOT a pod, so
+        # the scheduler can't see its memory. Reserve it, or pods get scheduled
+        # into the memory k3s needs and the kernel OOM-kills k3s — the whole
+        # control plane at once.
+        - system-reserved=cpu=300m,memory=1Gi
+        - eviction-hard=memory.available<200Mi,nodefs.available<10%
+    preK3sCommands:
+      - mkdir -p /var/log/kubernetes/audit
+    files:
+      # API server audit policy (ADR-0010). The content comes from a Secret so
+      # it stays readable in its own file (audit-policy.yaml); bootstrap.sh
+      # builds that Secret from the file.
+      - path: /etc/rancher/k3s/audit-policy.yaml
+        owner: root:root
+        permissions: "0600"
+        contentFrom:
+          secret:
+            name: lab-audit-policy
+            key: policy.yaml
+      # kubeadm-based CAPI had a `users:` field; the k3s bootstrap provider doesn't.
+      - path: /root/.ssh/authorized_keys
+        owner: root:root
+        permissions: "0600"
+        content: "${VM_SSH_KEYS}"
+      # NO GOMEMLIMIT on k3s — deliberately. It used to be 900MiB, below what k3s needs:
+      # measured on this cluster, the live Go heap is ~700 MiB and RSS ~1.15 GB. A soft
+      # limit under the live heap makes the GC run back-to-back trying to get below it
+      # (3.85 collections per second, 3.57 cores burnt on an otherwise idle API server).
+      # A memory limit only helps when it sits well ABOVE the live heap; the same rule
+      # applies to every Go component in this repo (limit >= ~1.5x measured live heap).
+      # kube-vip: API server VIP (cp_enable) AND LoadBalancer Service IPs
+      # (svc_enable). k3s applies everything in server/manifests at start-up, before
+      # any CNI or VIP exists — kube-vip is hostNetwork, so it doesn't need them.
+      # The Service IP is chosen per Service with the `kube-vip.io/loadbalancerIPs`
+      # annotation (Traefik: platform/ingress); no IP pool controller needed.
+      # CNI: Cilium instead of k3s's flannel + kube-router (ADR-0025). Two files, both applied before
+      # anything else starts: the k3s flags that switch flannel and its NetworkPolicy off, and the
+      # HelmChart k3s's helm-controller installs on the host network (`bootstrap: true`) — ArgoCD
+      # can't install the CNI, it needs pod networking itself. The HelmChart below is a COPY of
+      # platform/cilium/helmchart.yaml; `make network-check` fails if the two differ.
+      # NOTE: this is for NEW nodes only. Editing the live KThreesControlPlane would make Cluster API
+      # roll the control plane onto a second VM, which this host has no RAM for; the existing node is
+      # migrated in place (docs/runbooks/cni-migration.md).
+      - path: /etc/rancher/k3s/config.yaml.d/10-cilium.yaml
+        owner: root:root
+        permissions: "0644"
+        content: |
+          flannel-backend: none
+          disable-network-policy: true
+      - path: /var/lib/rancher/k3s/server/manifests/cilium.yaml
+        owner: root:root
+        content: |
+          # ----------------------------------------------------------------------------
+          # Cilium — the cluster's CNI, NetworkPolicy engine and flow recorder (ADR-0025)
+          #
+          # Replaces k3s's flannel + kube-router NetworkPolicy. What we gain is Hubble: every flow with pod
+          # identity, verdict and drop reason — the in-cluster equivalent of VPC Flow Logs. Before this, a
+          # pod blocked by an egress allowlist was dropped silently and nobody could tell.
+          #
+          # HOW IT IS INSTALLED — not by ArgoCD at first. ArgoCD itself needs pod networking, so the CNI has
+          # to exist before it. k3s's helm-controller installs this HelmChart object (`bootstrap: true` makes
+          # the install Job run on the host network, before any CNI is up). For a NEW cluster the same
+          # manifest is embedded in infra/capi/cluster.yaml (check-network.py fails if the two copies
+          # differ); for the EXISTING cluster follow docs/runbooks/cni-migration.md (in-place migration).
+          # Once running, an ArgoCD Application may adopt it (platform/cilium/application.yaml, added
+          # AFTER the migration — adding it earlier would install Cilium on a flannel cluster and cut it).
+          #
+          # Every value below has a reason; none is a default copied from a tutorial.
+          # ----------------------------------------------------------------------------
+          apiVersion: helm.cattle.io/v1
+          kind: HelmChart
+          metadata:
+            name: cilium
+            namespace: kube-system
+          spec:
+            repo: https://helm.cilium.io/
+            chart: cilium
+            version: 1.19.8
+            targetNamespace: kube-system
+            bootstrap: true
+            valuesContent: |-
+              # The API server through kube-vip: the agent must reach it before any Service exists, so it
+              # can't use the in-cluster `kubernetes` Service. Address plan: infra/check-network.py (api_vip).
+              k8sServiceHost: 10.10.1.5
+              k8sServicePort: 6443
+
+              # Keep the pod network we already have. k3s allocates a /24 per node out of cluster-cidr
+              # (10.244.0.0/16, infra/capi/cluster.yaml); `kubernetes` IPAM hands those out instead of
+              # inventing a second pool, so nothing in the address plan changes.
+              ipam:
+                mode: kubernetes
+              routingMode: tunnel
+              tunnelProtocol: vxlan
+              # Pod traffic to anywhere outside the pod CIDR is masqueraded to the node IP — the same thing
+              # flannel did. The Proxmox firewall rules (`cluster-net` source) and the CSI controller depend on it.
+              ipv4NativeRoutingCIDR: 10.244.0.0/16
+              enableIPv4Masquerade: true
+
+              # DECIDED BY THE REHEARSAL (infra/cilium-lab): false keeps kube-proxy and changes the least. If
+              # egress policies that name a Service's pods break under it, the rehearsal says so and this
+              # becomes true together with `disable-kube-proxy` in the k3s config.
+              kubeProxyReplacement: false
+
+              # Our egress allowlists use `ipBlock` for the API server and the VPC (10.10.1.0/24). Cilium
+              # does NOT match nodes by CIDR unless asked — without this every platform policy that reaches
+              # the API server (ESO, ArgoCD, CNPG, monitoring...) would silently drop.
+              policyCIDRMatchMode: nodes
+
+              # LoadBalancer addresses belong to kube-vip (Traefik .200, vpc-dns .53 via annotation). Cilium's
+              # own LB IPAM is on by default; with no pool defined it would idle, but two things able to hand
+              # out the same Service IP is a conflict waiting for the day somebody defines a pool.
+              enableLBIPAM: false
+
+              # No L7 policy and no Gateway API here: the embedded Envoy would cost memory for nothing.
+              envoy:
+                enabled: false
+              l7Proxy: false
+
+              operator:
+                replicas: 1
+                resources:
+                  requests: { cpu: 20m, memory: 64Mi }
+                  limits: { memory: 192Mi }
+
+              # NOT MEASURED YET. Typical for a one-node cluster: agent 180-250 MiB, relay ~40 MiB. The node
+              # has ~0 headroom (96%), so measure on day one: `kubectl -n kube-system top pod -l k8s-app=cilium`,
+              # and set the limit to >= 1.5x the live use (the rule from ADR-0015).
+              resources:
+                requests: { cpu: 50m, memory: 200Mi }
+                limits: { memory: 512Mi }
+
+              hubble:
+                enabled: true
+                relay:
+                  enabled: true
+                  resources:
+                    requests: { cpu: 10m, memory: 32Mi }
+                    limits: { memory: 128Mi }
+                # No UI: another ~50 MiB. `hubble observe` (in the agent pod) and VictoriaLogs are enough.
+                ui:
+                  enabled: false
+                # Flow logs to STDOUT: the existing vlagent ships container logs to VictoriaLogs, so the flow
+                # log needs no extra component. The filters keep the volume sane:
+                #   allow  every drop anywhere; everything to/from the application namespaces; anything
+                #          leaving for the internet (reserved:world)
+                #   deny   kube-system chatter, and monitoring's scrapes (30 s x every pod) unless dropped
+                # Check the log volume after the first day and tighten.
+                export:
+                  static:
+                    enabled: true
+                    filePath: stdout
+                    fieldMask:
+                      - time
+                      - verdict
+                      - drop_reason_desc
+                      - traffic_direction
+                      - is_reply
+                      - IP
+                      - l4
+                      - source.namespace
+                      - source.pod_name
+                      - destination.namespace
+                      - destination.pod_name
+                    allowList:
+                      - '{"verdict":["DROPPED","ERROR"]}'
+                      - '{"source_pod":["example-dev/"]}'
+                      - '{"destination_pod":["example-dev/"]}'
+                      - '{"destination_label":["reserved:world"]}'
+                    denyList:
+                      - '{"source_pod":["kube-system/"],"destination_pod":["kube-system/"]}'
+                      - '{"source_pod":["monitoring/"],"verdict":["FORWARDED"]}'
+
+              prometheus:
+                enabled: false
+              rollOutCiliumPods: true
+      - path: /var/lib/rancher/k3s/server/manifests/kube-vip.yaml
+        owner: root:root
+        content: |
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: kube-vip
+            namespace: kube-system
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: system:kube-vip-role
+          rules:
+            - apiGroups: [""]
+              resources: ["services/status"]
+              verbs: ["update"]
+            - apiGroups: [""]
+              resources: ["services", "endpoints"]
+              verbs: ["list", "get", "watch", "update"]
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["list", "get", "watch", "update", "patch"]
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["list", "get", "watch", "update", "create"]
+            - apiGroups: ["discovery.k8s.io"]
+              resources: ["endpointslices"]
+              verbs: ["list", "get", "watch", "update"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: system:kube-vip-binding
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: system:kube-vip-role
+          subjects:
+            - kind: ServiceAccount
+              name: kube-vip
+              namespace: kube-system
+          ---
+          apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: kube-vip
+            namespace: kube-system
+          spec:
+            selector:
+              matchLabels: { app.kubernetes.io/name: kube-vip }
+            template:
+              metadata:
+                labels: { app.kubernetes.io/name: kube-vip }
+              spec:
+                # Control plane only: both VIPs must sit on the node that is always on.
+                nodeSelector:
+                  node-role.kubernetes.io/control-plane: "true"
+                tolerations:
+                  - operator: Exists
+                serviceAccountName: kube-vip
+                hostNetwork: true
+                containers:
+                  - name: kube-vip
+                    # Version from the cluster-api-k3s Proxmox sample, which it was tested with.
+                    image: ghcr.io/kube-vip/kube-vip:v0.8.7
+                    args: ["manager"]
+                    env:
+                      - { name: vip_arp, value: "true" }
+                      - name: vip_nodename
+                        valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+                      - { name: vip_interface, value: "" }
+                      - { name: address, value: "10.10.1.5" }
+                      - { name: port, value: "6443" }
+                      - { name: cp_enable, value: "true" }
+                      - { name: cp_namespace, value: kube-system }
+                      - { name: svc_enable, value: "true" }
+                      - { name: svc_leasename, value: plndr-svcs-lock }
+                      - { name: vip_leaderelection, value: "true" }
+                      - { name: vip_leasename, value: plndr-cp-lock }
+                      - { name: vip_leaseduration, value: "15" }
+                      - { name: vip_renewdeadline, value: "10" }
+                      - { name: vip_retryperiod, value: "2" }
+                    resources:
+                      requests: { cpu: 10m, memory: 24Mi }
+                      limits: { memory: 64Mi }
+                    securityContext:
+                      capabilities:
+                        add: [NET_ADMIN, NET_RAW]
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxMachineTemplate
+metadata:
+  name: lab-control-plane
+  namespace: cluster-lab
+spec:
+  template:
+    spec:
+      sourceNode: pve
+      templateID: 9001
+      full: true
+      format: raw
+      pool: capi
+      # The SSD (see header). The template (9001) lives on the same storage, so the
+      # full clone stays inside one thin pool and CAPMOX needs ACLs on one datastore.
+      storage: local-lvm
+      numSockets: 1
+      numCores: 4
+      # 8 GB — the most the host can spare. 11.85 GB total − ~2.4 GB Proxmox (Ceph off)
+      # = ~9.4 GB, minus ~1.4 GB headroom for the host. Proxmox allows memory overcommit,
+      # so exceeding the host's RAM doesn't fail at VM start: the host OOM killer later
+      # kills the VM — the whole cluster. If Ceph is still running on the host (~0.7 GB,
+      # unused here), use 7168. Budget for this VM: docs/capacity.md.
+      memoryMiB: 8192
+      disks:
+        bootVolume:
+          disk: scsi0
+          sizeGb: 40
+      network:
+        networkDevices:
+          # Bridge = SDN VNet (infra/proxmox/network.tf). VMs are not on the home LAN.
+          - { name: net0, bridge: k8s, model: virtio }

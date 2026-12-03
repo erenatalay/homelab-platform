@@ -1,0 +1,148 @@
+# ── Tenant (project) definition ─────────────────────────────────────────────
+#
+# Everything this chart produces is for ONE project. Adding a new project
+# = writing `projects/<name>/tenant.yaml`. No file in the platform layer needs
+# touching — if it did, every new project would be a checklist of steps that
+# could be forgotten.
+#
+# It produces:
+#   - per environment: Namespace + PSA labels + ResourceQuota + LimitRange
+#   - a project-specific ArgoCD AppProject (blast radius)
+#   - RoleBindings for the project's developer group
+#   - ArgoCD Applications per service × environment
+#   - (optional) a CloudNativePG cluster per environment
+#   - (optional) a PR-preview ApplicationSet
+
+# Project name. Namespaces are named `<project>-<env>`.
+project: ""
+
+displayName: ""
+
+# ── Ownership ───────────────────────────────────────────────────────────────
+# `team` is an RBAC GROUP: people in the `<team>-developer` group are granted
+# access in this project's namespaces. They have NO access in another project's
+# namespaces — that's the whole point on a multi-project cluster.
+owner:
+  team: ""
+  contact: ""
+
+# ── Repository ──────────────────────────────────────────────────────────────
+repoURL: https://github.com/your-github-user/homelab-platform.git
+targetRevision: main
+
+# Path of the service chart inside the repo. Projects share a common chart;
+# a project with its own chart can change this.
+chartPath: k8s/chart
+
+# ── Environments ────────────────────────────────────────────────────────────
+# Each project OWNS its environment list. One project may want only `test` and
+# `prod`; another may use dev/test/prod. The platform carries both the
+# same way.
+environments: {}
+# environments:
+#   dev:
+#     # Capacity class. Defaults to nonprod — an environment that doesn't
+#     # explicitly say it's prod shouldn't get prod's priority.
+#     #   nonprod : nonprod-labelled nodes only; yields to prod when the node is full
+#     #   prod    : all nodes; preempts nonprod pods when the node is full
+#     tier: nonprod
+#     # prod only: pin EVERY pod of this namespace to the prod worker pool (nodes labelled
+#     # platform-lab.io/nonprod=false, infra/capi/workers.yaml; ADR-0029). Switch on only after the
+#     # workers are Ready, or every pod stays Pending. nonprod environments are always pinned to
+#     # nonprod=true (the control plane) and ignore this.
+#     dedicatedNodes: false
+#     psa: baseline          # baseline | restricted
+#     autoSync: true         # false in prod: a human starts the sync
+#     targetRevision: main   # Git branch this environment tracks (default: top-level targetRevision)
+#     preview: false         # true only for per-PR preview namespaces (adds platform-lab.io/preview label)
+#     quota:
+#       requestsCpu: "4"
+#       requestsMemory: 8Gi
+#       limitsMemory: 8Gi
+#       pods: "30"
+#       pvc: "10"
+#       # SSD tier budget (StorageClass proxmox-ssd). Default 0 = none; feature/test can't have
+#       # any (the chart refuses). Keep it WELL under the SSD pool's free space: the pool is
+#       # shared with the control plane's disk (docs/adr/0016-storage-tiers.md).
+#       ssdStorage: 10Gi
+#     limitRange:
+#       defaultMemory: 256Mi
+#       defaultRequestCpu: 50m
+#       defaultRequestMemory: 128Mi
+#       maxMemory: 2Gi
+
+# ── Services ────────────────────────────────────────────────────────────────
+# One ArgoCD Application is generated per environment for each. The values file
+# is expected at `projects/<project>/envs/<service>/<env>.yaml`.
+services: []
+# services:
+#   - name: web
+#     previewHost: myproject-feature  # PR previews: https://myproject-feature-<PR no>.<tailnet>.ts.net
+#   - name: backend
+#   - name: beta
+#     environments: [dev]   # only these environments get an Application (default: all)
+#
+# A service name is also its code directory and image: app/<name>/Dockerfile is built by CI into
+# ghcr.io/<repo>/<name>. Names must be unique across ALL projects (e.g. `orders-web`).
+
+# ── Secrets (ADR-0019) ──────────────────────────────────────────────────────
+# Delivered to EVERY environment by External Secrets (templates/app-secrets.yaml).
+secrets:
+  # Random per-environment values the apps read by name (envs/<svc>/<env>.yaml secretEnv).
+  # Generated once in the cluster; never in Git, never typed by a person.
+  #   - { name: myproject-web, key: session-secret }
+  generated: []
+  # Optional valueTemplate: ESO v2 template applied to the renamed key. For apps needing a
+  # 64-character hex key: '{{ index . "secret-key" | sha256sum }}'. CreatedOnce still applies.
+  # Copy named properties from the existing vault (secrets namespace).
+  # - { name: my-database, remoteKey: db-myproject-dev, keys: [username, password] }
+  external: []
+  # Copy the GHCR pull credential (secrets/ghcr-pull-token) into every environment as
+  # `ghcr-pull`, the Secret the app chart's image.pullSecrets points to.
+  registryPull: true
+
+# ── PR previews ─────────────────────────────────────────────────────────────
+# One environment per PR labeled `preview` (templates/previews.yaml, ADR-0021), in namespace
+# `<project>-pr-<no>`. Every service needs `projects/<project>/envs/<service>/preview.yaml`; the
+# service with `previewHost` gets https://<previewHost>-<PR no>.<tailnet>.ts.net.
+previews:
+  enabled: false
+  # label: preview                     # PRs carrying this label get an environment
+  # appSecretName: github-app-previews # GitHub App ArgoCD reads PRs with (`make platform`)
+  # psa: baseline
+  # policyMode: audit
+  quota: { requestsCpu: "500m", requestsMemory: 1Gi, limitsMemory: 2Gi, pods: "8", pvc: "2" }
+
+# Render ONLY namespaces + quotas + LimitRange (+ Secrets, database). The preview ApplicationSet uses
+# this to create a PR namespace with exactly the same guards as dev, without
+# duplicating the project's AppProject, RBAC or Applications.
+namespacesOnly: false
+
+# ── Database ────────────────────────────────────────────────────────────────
+# PostgreSQL per environment through CloudNativePG (templates/database.yaml, ADR-0023). No pooler.
+database:
+  enabled: false
+  # Name of the CNPG Cluster; the same in every environment (each lives in its own namespace).
+  # The service chart finds it as `database.cluster` and reads the Secret `<name>-app`.
+  # name: myproject-db
+  # Long-lived environments that get a database. PR previews get one automatically.
+  # environments: [dev, test, prod]
+  # instances: 1
+  # storageSize: 5Gi            # long-lived environments
+  # previewStorageSize: 2Gi     # PR previews
+  # storageClass: proxmox-disk
+  # passwordFromVault: true     # long-lived environments use the password YOU set with
+  #                             #   `make db-password ENV=<env>` (vault entry `db-<project>-<env>`), not a generated one
+  # clients: [backend]          # services allowed to connect (NetworkPolicy); default: backend
+  # externalClients:            # selected service in another namespace, scoped to listed environments
+  #   - { namespace: tools-dev, service: tools-api, environments: [dev] }
+  # resources:                  # the "tiny" profile, measured against the node's memory budget
+  #   requests: { cpu: 50m, memory: 128Mi }
+  #   limits: { memory: 384Mi }
+  # overrides:                  # per environment: instances, storageSize, resources, sharedBuffers, ...
+  #   prod: { instances: 2, storageSize: 10Gi }   # instances: 2 = primary + streaming replica on
+  #                                               #   another node (needs 2 workers, ADR-0029)
+  # backup:                     # needs an S3-compatible store OUTSIDE the cluster
+  #   enabled: true
+  #   destinationPath: s3://bucket/myproject-db
+  #   endpointURL: https://<account>.r2.cloudflarestorage.com

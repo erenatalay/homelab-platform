@@ -1,0 +1,189 @@
+# ----------------------------------------------------------------------------
+# developer — can see the application, can't see its secrets
+#
+# Defined as a ClusterRole but bound per namespace with a RoleBinding, NOT a
+# ClusterRoleBinding. One definition, different scope per environment:
+# edit in dev, read-only in prod.
+# ----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: developer-view
+rules:
+  # The smallest set needed to see running workloads.
+  - apiGroups: [""]
+    resources: [pods, services, endpoints, configmaps, events,
+                persistentvolumeclaims, replicationcontrollers]
+    verbs: [get, list, watch]
+
+  # Reading logs is a separate subresource. It's the core of debugging;
+  # without it "read-only access" is useless in practice.
+  - apiGroups: [""]
+    resources: [pods/log, pods/status]
+    verbs: [get, list]
+
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [get, list, watch]
+
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+
+  - apiGroups: [argoproj.io]
+    resources: [rollouts, analysisruns, applications]
+    verbs: [get, list, watch]
+
+  # `secrets` deliberately ABSENT. Rationale in the README: whoever can read
+  # secrets owns that namespace, and "read-only" ends there.
+  # `pods/exec` and `pods/portforward` are absent too — both live in separate roles.
+
+---
+# ----------------------------------------------------------------------------
+# developer-edit — bound in every environment except prod (dev, test)
+#
+# Adds write permissions on top of view. NOT bound in prod: the only write
+# path there is Git and ArgoCD.
+# ----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: developer-edit
+rules:
+  - apiGroups: ["", apps, batch, networking.k8s.io, autoscaling, argoproj.io]
+    resources: [pods, services, configmaps, deployments, replicasets,
+                statefulsets, jobs, cronjobs, ingresses,
+                horizontalpodautoscalers, rollouts]
+    verbs: [get, list, watch, create, update, patch, delete]
+
+  # Port-forward: a tunnel from local to a database/service. It bypasses
+  # NetworkPolicy entirely, so non-prod only.
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [create]
+
+  # Deleting pods (restarting) yes, exec no — exec belongs to on-call.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+
+---
+# ----------------------------------------------------------------------------
+# oncall — during incidents, prod included
+#
+# What on-call needs at midnight: exec, restart, scaling, drain. Still NO
+# secret reads — if resolving an incident requires reading secrets, either
+# the runbook or the design is lacking.
+# ----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oncall
+rules:
+  - apiGroups: [""]
+    resources: [pods/exec, pods/portforward]
+    verbs: [create]
+
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+
+  # Node maintenance: cordon/drain. Drain produces pod evictions.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch, patch, update]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+
+  # Scaling — to add capacity during a traffic spike.
+  - apiGroups: [apps]
+    resources: [deployments, deployments/scale, statefulsets, statefulsets/scale]
+    verbs: [get, list, watch, patch, update]
+
+  # Pausing/rolling back a Rollout: the first move when a bad release is spreading.
+  - apiGroups: [argoproj.io]
+    resources: [rollouts]
+    verbs: [get, list, watch, patch, update]
+
+---
+# ----------------------------------------------------------------------------
+# cluster-viewer — read the whole cluster, change nothing (Headlamp's login)
+#
+# Bound by the Headlamp chart to its ServiceAccount (platform/argocd/apps/headlamp.yaml).
+# Cluster-wide on purpose: a live UI that can't see nodes, all namespaces and their logs
+# isn't useful. Same line as developer-view: no `secrets`, no exec/portforward, no writes.
+# ----------------------------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-viewer
+rules:
+  - apiGroups: [""]
+    resources: [nodes, namespaces, pods, services, endpoints, configmaps, events,
+                persistentvolumes, persistentvolumeclaims, replicationcontrollers,
+                resourcequotas, limitranges, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log, pods/status, nodes/status]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingressclasses, networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, csidrivers, volumeattachments]
+    verbs: [get, list, watch]
+  - apiGroups: [scheduling.k8s.io]
+    resources: [priorityclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  # Live CPU/RAM per node and pod (k3s metrics-server, the same source as `kubectl top`).
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes, pods]
+    verbs: [get, list]
+  # Custom resources worth seeing: CRD list, ArgoCD apps, CNPG databases, ESO sync state.
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list, watch]
+  - apiGroups: [argoproj.io]
+    resources: [applications, applicationsets, appprojects]
+    verbs: [get, list, watch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters, backups, scheduledbackups, poolers]
+    verbs: [get, list, watch]
+  - apiGroups: [external-secrets.io]
+    resources: [externalsecrets, clustersecretstores, secretstores]
+    verbs: [get, list, watch]
+  # RBAC objects (who can do what) — reading them reveals no secret values.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+    verbs: [get, list, watch]

@@ -1,0 +1,41 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: csi-driver
+  namespace: argocd
+  annotations:
+    # Before the StorageClass: the class is useless without the driver.
+    argocd.argoproj.io/sync-wave: "-23"
+spec:
+  project: platform
+  source:
+    # The chart is also published as OCI
+    # (oci://ghcr.io/sergelogvinov/charts/proxmox-csi-plugin), but in ArgoCD
+    # OCI repos must be registered separately. The Git path needs no extra
+    # setup and pins the version to a tag.
+    repoURL: https://github.com/sergelogvinov/proxmox-csi-plugin
+    targetRevision: v0.20.0
+    path: charts/proxmox-csi-plugin
+    helm:
+      values: |
+        # Don't let the chart GENERATE credentials: values live in Git, the API
+        # token can't be written there. The Secret is applied by hand —
+        # rationale in platform/storage/README.md.
+        existingConfigSecret: proxmox-csi-plugin
+        existingConfigSecretKey: config.yaml
+
+        # The node plugin must run on EVERY node (a volume can't attach on a node
+        # without it); only the control plane exists today (ADR-0015).
+        node:
+          nodeSelector: {}
+          tolerations:
+            - operator: Exists
+
+        metrics:
+          enabled: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: csi-proxmox
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true, ServerSideApply=true]

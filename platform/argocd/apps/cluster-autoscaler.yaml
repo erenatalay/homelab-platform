@@ -1,0 +1,101 @@
+# ----------------------------------------------------------------------------
+# Node scaling for the prod worker pool (ADR-0029): Pending pod → new Proxmox VM
+#
+#   load rises → HPA adds pods → no room on the two prod workers → pod Pending
+#   → cluster-autoscaler waits 60 s → MachineDeployment lab-prod replicas += 1
+#   → CAPI + CAPMOX clone template 9001 → the k3s agent joins → the pod is scheduled
+#
+# Only ONE group is managed: lab-prod (infra/capi/workers.yaml, min 2 / max 3, limits live in that
+# file's annotations, not here). The control plane is not a group, so dev can never grow anything:
+#   - dev pods have priority -100 and the autoscaler ignores pods below -10
+#     (expendable-pods-priority-cutoff, platform/autoscaling/priorityclasses.yaml);
+#   - dev pods may only run on nonprod=true nodes, and the group's nodes are nonprod=false,
+#     so the autoscaler also knows that adding a prod worker would not help a dev pod.
+#
+# The cluster manages itself (clusterctl move), so CAPI objects and workloads share one API
+# server: incluster-incluster.
+#
+# It scales UP slowly on purpose (a VM takes 5-10 min) and DOWN slowly (10 min): with two warm
+# nodes the pods absorb a spike first; the autoscaler handles sustained growth. The host's RAM and
+# CPU are the real ceiling, so max-size 3 is a hard cap, not a suggestion.
+# ----------------------------------------------------------------------------
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cluster-autoscaler
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-16"
+spec:
+  project: platform
+  source:
+    repoURL: https://kubernetes.github.io/autoscaler
+    chart: cluster-autoscaler
+    # App version 1.35 = Kubernetes 1.35 (k3s v1.35.9). The autoscaler's minor version must
+    # match the cluster's: its scheduler simulation is compiled from that version's code.
+    # Bump both together (infra/capi/versions.env).
+    targetRevision: 9.59.0
+    helm:
+      values: |
+        cloudProvider: clusterapi
+        clusterAPIMode: incluster-incluster
+        autoDiscovery:
+          clusterName: lab
+          namespace: cluster-lab
+
+        extraArgs:
+          # Give a Pending pod 60 s: a momentary HPA spike, or room freed by a finishing pod,
+          # shouldn't open a VM.
+          new-pod-scale-up-delay: 60s
+          # Clone + boot + k3s join. A VM exceeding this is considered failed and the
+          # autoscaler stops waiting for it.
+          max-node-provision-time: 15m
+          # A freshly added node is not a scale-down candidate for 10 min, and an idle node must
+          # stay idle for 10 min: with a 5-10 min boot, shorter values make the pool flap.
+          scale-down-unneeded-time: 10m
+          scale-down-delay-after-add: 10m
+          # Default is -10; written explicitly because "dev can't open nodes" depends on exactly
+          # this number (platform/autoscaling/priorityclasses.yaml).
+          expendable-pods-priority-cutoff: -10
+          # The chart's own pods use emptyDir for readOnlyRootFilesystem. With the default (true),
+          # a single pod with emptyDir would keep a node up forever.
+          skip-nodes-with-local-storage: false
+          # One group only: nothing to balance.
+          balance-similar-node-groups: false
+          # Scale-down honours PodDisruptionBudgets (the default), so a node whose eviction would
+          # break a PDB (a CNPG primary, the 2-replica website) is never removed.
+
+        # Pinned to the control plane: the autoscaler must not be running on a worker it is
+        # scaling down.
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+
+        # Scale-from-zero / capacity reads the node shape from the infrastructure template.
+        # The chart's built-in RBAC doesn't know CAPMOX's kind, so without this the autoscaler
+        # can't list ProxmoxMachineTemplates.
+        rbac:
+          additionalRules:
+            - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+              resources: ["proxmoxmachinetemplates"]
+              verbs: ["get", "list", "watch"]
+
+        # Go process, so the usual rule applies (ADR-0015): NO GOMEMLIMIT below the live heap.
+        # Requests/limits are a first guess; measure with `kubectl top pod -n kube-system`.
+        resources:
+          requests: { cpu: 50m, memory: 128Mi }
+          limits: { memory: 384Mi }
+
+        # OFF: the cluster has no prometheus-operator ServiceMonitor CRD (VictoriaMetrics only
+        # ships VMServiceScrape), so enabling this would fail the sync. Add a VMServiceScrape
+        # for the autoscaler's :8085 metrics together with the alerts (ADR-0029, "open items").
+        serviceMonitor:
+          enabled: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

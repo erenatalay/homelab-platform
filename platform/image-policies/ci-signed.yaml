@@ -1,0 +1,37 @@
+# ----------------------------------------------------------------------------
+# Our images run only if ci.yml signed them on main or dev (ADR-0019, ADR-0027)
+#
+# Keyless: there is no key to leak or rotate. The signature is bound to the GitHub OIDC identity
+# of the workflow that built the image, recorded in Sigstore's public transparency log (Rekor).
+# So "signed" means exactly: built by .github/workflows/ci.yml, on main or dev, in this repository.
+# An image built on a fork, another branch (a PR's), another workflow or a laptop fails.
+#
+# dev builds are accepted cluster-wide, not only in dev namespaces: matching ClusterImagePolicies
+# must ALL pass, so a narrower policy for prod could not be added on top of this one. prod stays on
+# main images by Git instead: only ci.yml on main writes prod.yaml, and promote.yml (the rollback)
+# verifies the ci.yml@main identity itself. Rename ci.yml or a branch → change both places.
+#
+# Digests: the deployments reference `repo:tag@sha256:…` (k8s/chart service.image), so the
+# controller verifies that exact digest and has nothing to rewrite.
+#
+# Escape hatch for an emergency: `mode: warn` here (one commit) instead of disabling the webhook.
+# ----------------------------------------------------------------------------
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: platform-lab-ci-signed
+spec:
+  # Verified 2026-10-06 in warn mode first: the ci.yml@main images passed, an unsigned one
+  # was refused. Then switched to enforce.
+  mode: enforce
+  images:
+    - glob: "ghcr.io/your-github-user/homelab-platform/**"
+  authorities:
+    - name: ci-main-or-dev
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subjectRegExp: '^https://github\.com/your-github-user/homelab-platform/\.github/workflows/ci\.yml@refs/heads/(main|dev)$'
+      ctlog:
+        url: https://rekor.sigstore.dev

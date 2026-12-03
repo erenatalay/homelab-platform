@@ -1,0 +1,20 @@
+# The public entry: the named Cloudflare tunnel for PROD on your domain (ADR-0028). dev/test are never public.
+# The tunnel token is not in Git: `make cloudflare-tunnel-secret`. Delete this file to take
+# prod offline.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: public-tunnel
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/public-tunnel
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: public-tunnel
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [ServerSideApply=true]

@@ -1,0 +1,29 @@
+# SLO/alert rules are a separate Application.
+# Why not together with the chart: rules change often, chart upgrades rarely.
+# Separating them means changing an alert threshold doesn't require
+# re-syncing the whole chart.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-rules
+  namespace: argocd
+  annotations:
+    # After `monitoring` (-10), which installs the VMRule / PrometheusRule CRDs.
+    argocd.argoproj.io/sync-wave: "-9"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/monitoring
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    # On a fresh cluster the CRDs may not exist yet at dry-run time; the sync
+    # retries once `monitoring` has installed them.
+    syncOptions: [CreateNamespace=true, SkipDryRunOnMissingResource=true]
+    retry:
+      limit: 10
+      backoff: { duration: 30s, factor: 2, maxDuration: 5m }

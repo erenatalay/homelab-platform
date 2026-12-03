@@ -1,0 +1,33 @@
+# Copy: cp terraform.tfvars.example terraform.tfvars
+# terraform.tfvars is in .gitignore — still DON'T put SECRETS there, pass them
+# via environment variables (see below).
+
+
+# ── Required ────────────────────────────────────────────────────────────────
+# Proxmox's MagicDNS name — the name on its certificate (see README, step 7).
+# Your tailnet name is under Tailscale admin → DNS.
+pve_endpoint_host = "pve.TAILNET.ts.net"
+
+# ── Verify against your own setup ───────────────────────────────────────────
+# pve_node          = "pve"              # pvesh get /nodes
+# pve_lan_cidr      = "192.168.1.0/24"
+# node_datastore    = "local-lvm"        # pvesm status (SSD; etcd is slow on an HDD)
+# capi_template_vm_id = 9001            # image-builder template; leave unset until it exists
+
+# ── Firewall: TWO STEPS ─────────────────────────────────────────────────────
+# 1. apply  (rules are created, NOT enforced)
+# 2. verify visually in the Proxmox UI
+# 3. set to true, apply again
+firewall_enabled = false
+
+# ── Tailscale ACL: OVERWRITES your existing policy ──────────────────────────
+# Copy the existing policy from the admin panel before enabling.
+manage_tailscale_acl = false
+
+# ────────────────────────────────────────────────────────────────────────────
+# SECRETS — in environment variables, NOT in tfvars:
+#
+#   export TF_VAR_pve_api_token='terraform@pve!tf=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+#   export TF_VAR_tailscale_oauth_client_id='...'
+#   export TF_VAR_tailscale_oauth_client_secret='...'
+# ────────────────────────────────────────────────────────────────────────────

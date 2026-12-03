@@ -1,0 +1,68 @@
+# ── Dependencies and build output ───────────────────────────────────────────
+node_modules/
+dist/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+npm-debug.log*
+
+# ── Secrets and credentials ─────────────────────────────────────────────────
+# Environment files: .env.local, .env.production, ... Only the example is shared.
+.env
+.env.*
+!.env.example
+# direnv — typically holds the TF_VAR_* tokens for `make plan`.
+.envrc
+# May carry a registry auth token.
+.npmrc
+# Private keys: TLS, SSH, the GitHub App key (*.private-key.pem), keystores.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+# Kubernetes: cluster-admin access in plain text.
+kubeconfig
+*.kubeconfig
+secrets.yaml
+
+# ── Terraform ───────────────────────────────────────────────────────────────
+.terraform/
+# State holds the CAPMOX and CSI tokens in plain text.
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+# Variable files may hold values meant to stay local; only examples are shared.
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+*.tfvars.local
+# Saved plans (and their JSON form) contain sensitive values in plain text.
+*.tfplan
+*.tfplan.json
+# CLI config can hold an HCP Terraform / registry token.
+.terraformrc
+terraform.rc
+crash.log
+crash.*.log
+# Local-only overrides (HashiCorp's standard ignore list).
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# ── OS / editor ─────────────────────────────────────────────────────────────
+.DS_Store
+
+# ── Legacy: infra/cloudstack (removed, kept so a restore from history stays safe)
+cloudmonkey.ini
+.cloudstack.ini
+*.retry
+ansible/inventory/hosts.yml
+# Discovery output contains IPs and hostnames
+infra/cloudstack/scripts/output/

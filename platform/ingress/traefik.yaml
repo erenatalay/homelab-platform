@@ -1,0 +1,88 @@
+# ----------------------------------------------------------------------------
+# Traefik — the ingress controller packaged with k3s (ADR-0014)
+#
+# k3s installs Traefik itself (kube-system, HelmChart `traefik`). We don't
+# install a second chart; this HelmChartConfig is merged into k3s' values and
+# k3s' helm-controller re-renders Traefik when it changes.
+#
+# Replaces ingress-nginx (end-of-life since March 2026): one replica, ~60 MB
+# instead of two at ~120 MB each. Per-Ingress limits (rate limit, body size)
+# are Middlewares rendered by the service chart (k8s/chart/templates/ingress.yaml);
+# what applies to EVERY site lives here.
+# ----------------------------------------------------------------------------
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    # One replica, on the control plane: the ingress VIP (kube-vip, svc_enable)
+    # can only sit on the control plane, and with `externalTrafficPolicy: Local`
+    # traffic only goes to a node that runs a Traefik pod. A replica on a worker
+    # would never receive traffic, and would block that worker's scale-down.
+    deployment:
+      replicas: 1
+    nodeSelector:
+      node-role.kubernetes.io/control-plane: "true"
+
+    service:
+      annotations:
+        # kube-vip answers ARP for this address (no MetalLB / servicelb pool).
+        # Outside the node range .10-.30, inside the SDN subnet.
+        kube-vip.io/loadbalancerIPs: 10.10.1.200
+      spec:
+        # Keep the client IP: with `Cluster`, kube-proxy may SNAT the packet and
+        # rate limits / access logs would all see the node's IP.
+        externalTrafficPolicy: Local
+
+    # The keys live under `http:` in this chart version (40.x). The schema rejects them
+    # one level up — `helm template` against the chart catches it, kubeconform doesn't
+    # (a HelmChartConfig is just a string of YAML to Kubernetes).
+    ports:
+      web:
+        http:
+          # Every HTTP request → HTTPS (cert-manager's HTTP-01 challenge still
+          # works: Let's Encrypt follows the redirect and doesn't check the cert).
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+      websecure:
+        http:
+          # HSTS on every site (Middleware below).
+          middlewares:
+            - kube-system-hsts@kubernetescrd
+
+    # Access log as JSON: parseable in VictoriaLogs.
+    logs:
+      access:
+        enabled: true
+        format: json
+
+    # NO `env: GOMEMLIMIT` here: the chart derives GOMEMLIMIT from limits.memory itself, and a
+    # second definition makes the Deployment invalid ("duplicate entries for key GOMEMLIMIT"):
+    # k3s' helm-controller retried the install 311 times and Traefik never got this config.
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 256Mi }
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: hsts
+  namespace: kube-system
+spec:
+  headers:
+    stsSeconds: 31536000
+---
+# Minimum TLS version for every site. Traefik reads the TLSOption named
+# `default` as the default for all routers.
+apiVersion: traefik.io/v1alpha1
+kind: TLSOption
+metadata:
+  name: default
+  namespace: kube-system
+spec:
+  minVersion: VersionTLS12

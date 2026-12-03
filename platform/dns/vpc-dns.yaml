@@ -1,0 +1,165 @@
+# ----------------------------------------------------------------------------
+# VPC DNS — the private zone `lab.internal`
+#
+# The cloud equivalent is a private hosted zone (Route 53 / Cloud DNS / Azure Private DNS): names
+# that exist only inside the network. Before this, machines outside the cluster were reached by raw
+# IP (platform/dns/README.md, "Names inside the VPC").
+#
+# Who asks:
+#   pods          → cluster CoreDNS → `lab.internal` block in coredns-custom.yaml → this Service
+#   tailnet (Mac) → Tailscale split DNS (infra/proxmox/tailscale.tf) → 10.10.1.53 over the subnet route
+#
+# Authoritative ONLY: it answers its own zone and REFUSES everything else, and it has no egress at
+# all (NetworkPolicy below). Exposed on the tailnet, it therefore can't be abused as an open resolver
+# or leak cluster-internal names (it has no `kubernetes` plugin).
+#
+# Every address here is in the address plan (infra/check-network.py); `make lint` fails if the zone,
+# the LoadBalancer IP or the ClusterIP drifts from it.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vpc-dns
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vpc-dns
+  namespace: vpc-dns
+data:
+  # 1053, not 53: below 1024 a non-root process needs NET_BIND_SERVICE. The Service maps 53 → 1053.
+  # `log` writes one line per query to stdout → VictoriaLogs: the DNS query log a cloud resolver
+  # offers (Route 53 Resolver query logging). Volume is tiny: one zone, few clients.
+  Corefile: |
+    lab.internal:1053 {
+        errors
+        log . "{remote} {type} {name} {rcode}"
+        health :8080
+        ready :8181
+        file /etc/coredns/lab.internal.zone {
+            reload 30s
+        }
+    }
+  # Standard zone-file format (RFC 1035), the same one BIND and Route 53 import/export use.
+  # Changing a record: also raise the SOA serial (YYYYMMDDnn) — the `file` plugin reloads only when
+  # the serial grows. ConfigMap updates reach the pod within ~1 minute, no restart needed.
+  lab.internal.zone: |
+    $ORIGIN lab.internal.
+    $TTL 300
+    @        IN SOA ns.lab.internal. admin.lab.internal. (
+                    2026101101 ; serial
+                    3600       ; refresh
+                    600        ; retry
+                    604800     ; expire
+                    300 )      ; negative-answer TTL
+    @        IN NS  ns.lab.internal.
+    ns       IN A   10.10.1.53   ; this server
+    gw       IN A   10.10.1.1    ; VNet gateway = Proxmox host
+    pve      IN A   10.10.1.1    ; Proxmox API from inside the VPC (its certificate is for the .ts.net name)
+    api      IN A   10.10.1.5    ; kube-apiserver VIP
+    ingress  IN A   10.10.1.200  ; Traefik VIP
+    *.apps   IN A   10.10.1.200  ; host-based routing through Traefik, e.g. grafana.apps.lab.internal
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vpc-dns
+  namespace: vpc-dns
+  labels: { app.kubernetes.io/name: vpc-dns }
+spec:
+  # One replica: one node. A restart is a few seconds without *.lab.internal answers; nothing in the
+  # cluster depends on these names to start (the platform uses IPs and cluster DNS).
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: vpc-dns }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: vpc-dns }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: coredns
+          # Same project as the cluster's CoreDNS, separate instance: the cluster resolver stays k3s's
+          # and keeps its own upgrade cycle. Digest-pinned like every third-party image here.
+          # yamllint disable-line rule:line-length
+          image: docker.io/coredns/coredns:1.14.7@sha256:7efd3c635b03efd68c4e8398fc45f0d993d0e9ab016f72c1cefb0fd6d01aa286
+          args: ["-conf", "/etc/coredns/Corefile"]
+          ports:
+            - { name: dns, containerPort: 1053, protocol: UDP }
+            - { name: dns-tcp, containerPort: 1053, protocol: TCP }
+            - { name: health, containerPort: 8080, protocol: TCP }
+            - { name: ready, containerPort: 8181, protocol: TCP }
+          livenessProbe:
+            httpGet: { path: /health, port: health }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /ready, port: ready }
+            periodSeconds: 10
+          # NOT MEASURED yet: a CoreDNS serving one small zone usually sits around 15–20 MiB.
+          # Check with `kubectl -n vpc-dns top pod` after the first day and adjust.
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { memory: 64Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # NET_BIND_SERVICE even though we listen on 1053: the coredns binary carries it as a FILE
+            # capability (setcap in the image), and a bounding set without it makes exec fail with
+            # "operation not permitted" (CrashLoopBackOff, exit 255). The only capability the
+            # `restricted` Pod Security level allows adding; k3s's own CoreDNS does the same.
+            capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/coredns, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: vpc-dns }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vpc-dns
+  namespace: vpc-dns
+  annotations:
+    # kube-vip answers ARP for this address, like Traefik's .200 (no MetalLB / servicelb pool).
+    kube-vip.io/loadbalancerIPs: 10.10.1.53
+spec:
+  type: LoadBalancer
+  # Fixed so the cluster CoreDNS can forward to it by IP (coredns-custom.yaml) — a name would need
+  # the resolver to resolve its own upstream.
+  clusterIP: 10.96.0.53
+  # Cluster, not Local: the client IP doesn't matter here and the answer must not depend on which
+  # node holds the VIP.
+  externalTrafficPolicy: Cluster
+  selector: { app.kubernetes.io/name: vpc-dns }
+  ports:
+    - { name: dns, port: 53, targetPort: dns, protocol: UDP }
+    - { name: dns-tcp, port: 53, targetPort: dns-tcp, protocol: TCP }
+---
+# Default deny in BOTH directions, then exactly what DNS needs. Egress has no rule at all: an
+# authoritative server never has to ask anyone, so a compromised pod here can't reach anything.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vpc-dns
+  namespace: vpc-dns
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Queries from anywhere that can route here: the cluster CoreDNS and, via the node, the tailnet.
+    - ports:
+        - { protocol: UDP, port: 1053 }
+        - { protocol: TCP, port: 1053 }
+    # Kubelet probes. Not exposed outside: the Service publishes only 53.
+    - ports:
+        - { protocol: TCP, port: 8080 }
+        - { protocol: TCP, port: 8181 }
+  egress: []

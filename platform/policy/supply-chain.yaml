@@ -1,0 +1,157 @@
+# ----------------------------------------------------------------------------
+# Supply chain — what may run, and from where
+#
+# ValidatingAdmissionPolicy, same model as workload-hygiene.yaml (read its
+# header for how bindings choose Deny vs Audit).
+#
+# ── Image signatures: not here — platform/image-policies ──────────────────
+# VAP can't verify a signature (CEL has no network access). The Sigstore
+# policy-controller does it at admission in every project namespace
+# (ADR-0019), with the identity promote.yml also checks: ci.yml on main.
+# ----------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.platform-lab.io/description: >-
+      Images without a tag, or tagged :latest, are rejected.
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets, daemonsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [jobs, cronjobs]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+  matchConditions:
+    - name: bare-pod-or-workload
+      expression: >-
+        object.kind != 'Pod' || !has(object.metadata.ownerReferences)
+        || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec
+    - name: images
+      expression: >-
+        variables.podSpec.containers.map(c, c.image)
+        + variables.podSpec.?initContainers.orValue([]).map(c, c.image)
+  validations:
+    # A tag is ":<something without a slash>" at the end. "registry:5000/app"
+    # has a colon too, but it's the port: the slash after it rules it out.
+    - expression: "variables.images.all(i, i.matches(':[^/]+$'))"
+      message: "An image must have a tag (e.g. ghcr.io/your-github-user/homelab-platform/hello:1.0.42)."
+    - expression: "variables.images.all(i, !i.endsWith(':latest'))"
+      message: >-
+        The image tag cannot be ':latest'. If nobody knows which version runs,
+        nobody can roll back either.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-registries
+  annotations:
+    policies.platform-lab.io/description: >-
+      Images may be pulled from approved registries only.
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets, daemonsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [jobs, cronjobs]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+  matchConditions:
+    - name: bare-pod-or-workload
+      expression: >-
+        object.kind != 'Pod' || !has(object.metadata.ownerReferences)
+        || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec
+    - name: images
+      expression: >-
+        variables.podSpec.containers.map(c, c.image)
+        + variables.podSpec.?initContainers.orValue([]).map(c, c.image)
+  validations:
+    - expression: >-
+        variables.images.all(i, i.startsWith('ghcr.io/your-github-user/homelab-platform/')
+          || i.startsWith('ghcr.io/cloudnative-pg/'))
+      message: >-
+        Images may only come from ghcr.io/your-github-user/homelab-platform/ (apps) or
+        ghcr.io/cloudnative-pg/ (database; ADR-0023).
+        Add any other source to this policy first.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-latest-tag-enforce
+spec:
+  policyName: disallow-latest-tag
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-latest-tag-audit
+spec:
+  policyName: disallow-latest-tag
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-registries-enforce
+spec:
+  policyName: restrict-registries
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-registries-audit
+spec:
+  policyName: restrict-registries
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit

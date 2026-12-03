@@ -1,0 +1,50 @@
+# Tailscale operator and its proxies (ArgoCD, Grafana, any tailnet ingress): the API, the backends they
+# front (pods in any namespace), Tailscale's control plane and DERP relays (443, STUN 3478), and
+# WireGuard over UDP to peers — including peers on the home LAN, so a direct path still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: tailscale
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS: cluster CoreDNS (kube-system). Without it nothing resolves — the classic egress outage.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # kube-apiserver. Policies see the address AFTER kube-proxy's DNAT (node IP :6443); the
+    # ClusterIP entry covers CNIs that evaluate before it.
+    - to:
+        - ipBlock: { cidr: 10.10.1.0/24 }
+      ports:
+        - { protocol: TCP, port: 6443 }
+    - to:
+        - ipBlock: { cidr: 10.96.0.1/32 }
+      ports:
+        - { protocol: TCP, port: 443 }
+    # Its own namespace (components talking to each other).
+    - to:
+        - podSelector: {}
+    - to:
+        - namespaceSelector: {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # The internet, NOT the private networks: VPC, pods, services, home LAN, tailnet.
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+      ports:
+        - { protocol: TCP, port: 443 }
+        - { protocol: TCP, port: 80 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # The internet, NOT the private networks: VPC, pods, services, home LAN, tailnet.
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+        - ipBlock: { cidr: 192.168.0.0/16 }
+      ports:
+        - { protocol: UDP }

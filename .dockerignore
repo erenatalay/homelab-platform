@@ -1,0 +1,12 @@
+# The build context is the repo root, so allow-list only the service sources.
+# Everything else — Terraform state with plaintext tokens, kubeconfigs, docs — never reaches the
+# Docker builder. Add one `!app/<project>/<service>` line per service.
+*
+!app/example/hello
+
+**/node_modules
+**/.next
+**/dist
+**/*.tsbuildinfo
+**/.env*
+**/.DS_Store

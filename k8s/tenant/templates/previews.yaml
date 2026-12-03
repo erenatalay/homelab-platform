@@ -1,0 +1,140 @@
+{{- /*
+PR previews — one environment per PR against the tracked branch that carries the `preview` label
+(ADR-0021). Generated from tenant.yaml, so a project gets previews by setting
+`previews.enabled: true`: the service list, Secrets and database come from the same file as the
+long-lived environments, nothing is copied.
+
+OPT-IN BY LABEL, on purpose. The first version created one for EVERY open PR: with 14 PRs already
+open that was ~2 GB on a node already at 90% memory, which took it to 105% within a minute. Add
+the label to a PR to get its environment, remove it (or close the PR) to delete it.
+
+  PR #12 labeled → namespace <project>-pr-12 (+ quota, nonprod-only)
+                 → every service with image pr-12-sha-<head sha>
+                 → https://<previewHost>-12.<tailnet>.ts.net (Tailscale TLS)
+  new push       → head sha changes → new image tag → redeploy
+  PR closed      → Applications deleted → namespace (and its disk) deleted
+
+CI still never touches the cluster: pr.yml only builds the images and posts the link; ArgoCD
+discovers the PR itself through the GitHub API, with the GitHub App in argocd/github-app-previews
+(written by `make platform`).
+
+SECURITY: every source is pinned to the tracked branch, never the PR's head. The namespace
+Application runs in the `platform` project (cluster-scoped writes); reading k8s/tenant from a PR
+branch would let any PR create arbitrary cluster-wide resources. The only thing a PR contributes
+is its image, and pr.yml builds images only for PRs from this repository. The trade-off:
+chart/values changes inside a PR aren't previewed.
+
+`{{` "{{ ... }}" `}}` below is ApplicationSet (Go template) syntax, passed through Helm verbatim.
+*/ -}}
+{{- if and .Values.previews.enabled (not .Values.namespacesOnly) }}
+{{- $root := . -}}
+{{- $p := .Values.previews -}}
+{{- $repo := .Values.repoURL | trimSuffix ".git" | trimPrefix "https://github.com/" | splitList "/" -}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: previews-{{ .Values.project }}
+  namespace: argocd
+  labels:
+    {{- include "tenant.labels" . | nindent 4 }}
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  # Closing the PR must remove everything, including the disk.
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+
+  generators:
+    - matrix:
+        generators:
+          - pullRequest:
+              github:
+                owner: {{ index $repo 0 }}
+                repo: {{ index $repo 1 }}
+                appSecretName: {{ $p.appSecretName | default "github-app-previews" }}
+                labels: [{{ $p.label | default "preview" }}]
+              filters:
+                - targetBranchMatch: {{ printf "^%s$" .Values.targetRevision | quote }}
+              # Without a webhook, open/close is noticed within this interval.
+              requeueAfterSeconds: 120
+          - list:
+              elements:
+                - { component: namespace, project: platform, host: "" }
+                {{- range .Values.services }}
+                - { component: {{ .name }}, project: {{ $root.Values.project }}, host: {{ .previewHost | default "" | quote }} }
+                {{- end }}
+
+  template:
+    metadata:
+      name: "{{ .Values.project }}-pr-{{`{{ .number }}`}}-{{`{{ .component }}`}}"
+      labels:
+        platform-lab.io/preview: "true"
+        platform-lab.io/pr: "{{`{{ .number }}`}}"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: "{{`{{ .project }}`}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{ .Values.project }}-pr-{{`{{ .number }}`}}"
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        # The service Applications may be created before their namespace exists;
+        # they retry until the namespace Application has created it.
+        retry:
+          limit: 10
+          backoff: { duration: 30s, factor: 2, maxDuration: 5m }
+        syncOptions: [ServerSideApply=true]
+
+  templatePatch: |
+    spec:
+    {{`{{- if eq .component "namespace" }}`}}
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        syncOptions: [ServerSideApply=true]
+      # This chart again, in namespacesOnly mode: same PSA labels, quota, Secrets
+      # (ExternalSecrets, generated in the cluster) and database as dev — nothing duplicated.
+      source:
+        repoURL: {{ .Values.repoURL | quote }}
+        targetRevision: {{ .Values.targetRevision | quote }}
+        path: k8s/tenant
+        helm:
+          releaseName: "pr-{{`{{ .number }}`}}-namespace"
+          valuesObject:
+            project: {{ .Values.project }}
+            namespacesOnly: true
+            secrets:
+              {{- toYaml .Values.secrets | nindent 14 }}
+            database:
+              {{- toYaml .Values.database | nindent 14 }}
+            environments:
+              "pr-{{`{{ .number }}`}}":
+                preview: true
+                psa: {{ $p.psa | default "baseline" }}
+                # Like dev: policies warn + audit instead of denying.
+                policyMode: {{ $p.policyMode | default "audit" }}
+                quota:
+                  {{- toYaml $p.quota | nindent 18 }}
+    {{`{{- else }}`}}
+      sources:
+        - repoURL: {{ .Values.repoURL | quote }}
+          targetRevision: {{ .Values.targetRevision | quote }}
+          path: {{ .Values.chartPath }}
+          helm:
+            releaseName: "{{`{{ .component }}`}}"
+            valueFiles:
+              - "$values/projects/{{ .Values.project }}/envs/{{`{{ .component }}`}}/preview.yaml"
+            parameters:
+              - { name: partOf, value: {{ .Values.project }} }
+              - { name: priorityClassName, value: platform-nonprod }
+              # Immutable per commit: a new push changes the tag and triggers a redeploy.
+              - { name: image.tag, value: "pr-{{`{{ .number }}`}}-sha-{{`{{ .head_sha }}`}}" }
+              {{`{{- if .host }}`}}
+              - { name: ingress.host, value: "{{`{{ .host }}`}}-{{`{{ .number }}`}}" }
+              {{`{{- end }}`}}
+        - repoURL: {{ .Values.repoURL | quote }}
+          targetRevision: {{ .Values.targetRevision | quote }}
+          ref: values
+    {{`{{- end }}`}}
+{{- end }}

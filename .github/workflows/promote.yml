@@ -1,0 +1,149 @@
+name: promote
+
+# ROLLS prod BACK (or pins it) to a version built earlier on main (ADR-0027).
+#
+# Normally prod moves by itself: a push to main builds and writes prod.yaml (ci.yml). This
+# workflow is for when that release is bad: it writes an EARLIER main version into prod.yaml —
+# ArgoCD does the actual rollout (prod autoSync is ON). The next push to main moves prod forward
+# again. Only images ci.yml signed on main qualify (never a dev build).
+#
+#   Actions → promote → Run workflow → version: 1.0.49
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "version to put in prod (e.g. 1.0.49) — listed on the Releases page"
+        required: true
+      # `all` = every service that has a prod environment (projects/*/envs/<service>/prod.yaml).
+      services:
+        description: "Which services: all, or comma-separated names (e.g. hello,api)"
+        required: true
+        default: "all"
+
+# Shares ci.yml's group, so a promote and a CI bot commit never race on the same push.
+concurrency:
+  group: ci-refs/heads/main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    # Bot commits go to main only.
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      packages: read
+    env:
+      # Inputs go through env, never straight into `run:` — that is how script injection happens.
+      VERSION: ${{ inputs.version }}
+      SERVICES: ${{ inputs.services }}
+    steps:
+      - name: Version format
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::'$VERSION' is not a valid version (e.g. 1.0.49)"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release tags
+
+      # Resolved once, written back to SERVICES for every later step; an unknown name fails here
+      # instead of halfway through the prod commit.
+      - name: Service list
+        run: |
+          if [ "$SERVICES" = all ]; then
+            list=$(for svc in $(.github/scripts/services.sh | jq -r '.[]'); do
+                     if [ -n "$(.github/scripts/services.sh --envfile "$svc" prod)" ]; then echo "$svc"; fi
+                   done | paste -sd, -)
+          else
+            list=$(tr -d ' ' <<< "$SERVICES")
+            IFS=',' read -ra svcs <<< "$list"
+            for svc in "${svcs[@]}"; do
+              [[ "$svc" =~ ^[a-z0-9-]+$ ]] || { echo "::error::'$svc' is not a valid service name"; exit 1; }
+              [ -n "$(.github/scripts/services.sh --envfile "$svc" prod)" ] \
+                || { echo "::error::$svc has no prod.yaml (projects/*/envs/$svc/prod.yaml)"; exit 1; }
+            done
+          fi
+          [ -n "$list" ] || { echo "::error::no service has a prod environment"; exit 1; }
+          echo "SERVICES=$list" >> "$GITHUB_ENV"
+          echo "services: $list"
+
+      # ci.yml creates the tag only AFTER the Trivy gate passed. No tag = the version never left
+      # the build (a fixable CRITICAL, a failed run) and must not reach prod either.
+      - name: Is the version released
+        run: |
+          git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null \
+            || { echo "::error::tag v$VERSION does not exist: CI never released it (Trivy gate / failed run)."; exit 1; }
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Promoting a version that doesn't exist (or was cleaned up: ci.yml keeps the newest 5) is the
+      # easiest mistake. Check the registry first — otherwise prod would hit ImagePullBackOff.
+      # The digest read here is what gets verified AND written: no gap between the two.
+      - name: Do the images exist
+        run: |
+          IFS=',' read -ra svcs <<< "$SERVICES"
+          for svc in "${svcs[@]}"; do
+            image="ghcr.io/${{ github.repository }}/$svc:$VERSION"
+            digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest) \
+              || { echo "::error::$image is not in the registry (the last 5 versions are kept)."; exit 1; }
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::could not read the digest of $image"; exit 1; }
+            echo "$svc=$digest" >> digests.env
+            echo "$image@$digest OK"
+          done
+
+      - uses: sigstore/cosign-installer@v3
+
+      # Only an image built and signed by ci.yml on main may reach prod: not one pushed by hand,
+      # not one from another workflow or branch.
+      - name: Are the signatures valid
+        run: |
+          IFS=',' read -ra svcs <<< "$SERVICES"
+          identity='^https://github.com/${{ github.repository }}/\.github/workflows/ci\.yml@refs/heads/main$'
+          for svc in "${svcs[@]}"; do
+            digest=$(grep "^$svc=" digests.env | cut -d= -f2)
+            image="ghcr.io/${{ github.repository }}/$svc@$digest"
+            cosign verify "$image" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "$identity" \
+              > /dev/null \
+              || { echo "::error::$image is unsigned or was signed outside ci.yml (main)."; exit 1; }
+            echo "$image signature OK"
+          done
+
+      - name: Bump the prod tag
+        run: |
+          IFS=',' read -ra svcs <<< "$SERVICES"
+          changed=""
+          for svc in "${svcs[@]}"; do
+            file=$(.github/scripts/services.sh --envfile "$svc" prod)
+            digest=$(grep "^$svc=" digests.env | cut -d= -f2)
+            old=$(grep -m1 '^  tag:' "$file" | tr -d ' "' | cut -d: -f2)
+            sed -i "s|^  tag: .*|  tag: \"$VERSION\"|; s|^  digest: .*|  digest: \"$digest\"|" "$file"
+            git add "$file"
+            changed="$changed $svc($old→$VERSION)"
+          done
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --quiet && echo "prod already at $VERSION" && exit 0
+          # [skip ci]: prod.yaml must not trigger a new build.
+          git commit -m "chore(prod):$changed [skip ci]"
+          git pull --rebase origin main
+          git push
+
+          {
+            echo "### prod → $VERSION"
+            echo ""
+            echo "Changed:$changed"
+            echo ""
+            echo "ArgoCD applies it within a few minutes (prod autoSync is on)."
+          } >> "$GITHUB_STEP_SUMMARY"

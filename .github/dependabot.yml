@@ -1,0 +1,28 @@
+# Dependency updates.
+#
+# Versions are pinned everywhere (a GitOps requirement: the same commit must
+# always produce the same result). But pinned versions that never get updated
+# go stale and fill up with vulnerabilities within six months. Dependabot
+# resolves this: versions stay pinned, updates arrive as reviewable PRs.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /app/example/hello
+    schedule: { interval: weekly }
+    groups:
+      # Group minor upgrades into a single PR: nobody reviews 20 separate PRs,
+      # they just pile up.
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+
+  - package-ecosystem: docker
+    directory: /app/example/hello
+    schedule: { interval: monthly }
+
+  - package-ecosystem: terraform
+    directory: /infra/terraform
+    schedule: { interval: monthly }

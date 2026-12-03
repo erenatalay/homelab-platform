@@ -1,0 +1,15 @@
+{
+  "name": "hello",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Example service for the homelab platform: probes, JSON logs, graceful shutdown.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "typecheck": "node --check server.mjs",
+    "lint": "node --check server.mjs && node --check test/server.test.mjs",
+    "test": "node --test"
+  }
+}

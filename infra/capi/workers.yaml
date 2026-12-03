@@ -1,0 +1,168 @@
+# ----------------------------------------------------------------------------
+# Prod worker pool — Cluster API + CAPMOX + k3s agent (ADR-0029)
+#
+#   lab-control-plane  1 (cluster.yaml)  platform-lab.io/nonprod=true   platform + dev, ~8 GB
+#   lab-prod           2..3 (this file)  platform-lab.io/nonprod=false  prod tenants ONLY, 4 GB each
+#
+# WHY A SEPARATE FILE. cluster.yaml holds the KThreesControlPlane, and editing a live control
+# plane object makes CAPI roll the control plane onto a second VM (the host has no RAM for that:
+# memory note of ADR-0025). The worker pool has none of that risk, so it is applied on its own:
+#
+#     make workers                  # = envsubst < infra/capi/workers.yaml | kubectl apply -f -
+#
+# (cluster.yaml stays the one-time bootstrap file; `make cluster` does not apply this one.)
+#
+# HOW IT SCALES. HPA adds pods → a pod stays Pending (no room on either worker) →
+# cluster-autoscaler (platform/argocd/apps/cluster-autoscaler.yaml) waits 60 s, then raises
+# `replicas` on this MachineDeployment → CAPMOX clones template 9001 → the k3s agent joins
+# (air-gapped: binary and images are baked into the template) → the pod is scheduled.
+# Limits: the two annotations below. Nothing else grows this pool, and it can never grow past
+# `max-size`, so the physical host's RAM is protected by this number (see "Budget").
+#
+# MIN 2, not 0 (ADR-0013 had 0..1). A node takes 5-10 minutes to appear; prod must not wait for
+# one on a traffic spike, and with two warm nodes a drain (k3s upgrade, VM reboot) always leaves
+# a node for the pods to move to. Both nodes are warm; the autoscaler only handles SUSTAINED
+# growth beyond them.
+#
+# Budget (host 28 GB DDR3, Proxmox ~3.5 GB, control plane ~8 GB):
+#     2 workers × 4 GB = 8 GB  → 19.5 GB in use, ~8.5 GB free
+#     3 workers × 4 GB = 12 GB → 23.5 GB in use, ~4.5 GB free  ← the ceiling; the free part is also
+#                                                                  the HDD's page cache
+# CPU is the real limit: the reference host has 4 threads (no HT) and every VM shares them. More
+# nodes add RAM slices, NOT CPU. That is why max-size is 3 and the HPA maxReplicas are small.
+#
+# NO TAINT. Isolation is the namespace's PodNodeSelector (k8s/tenant/templates/namespaces.yaml:
+# prod pods may only run on nonprod=false nodes; dev pods only on nonprod=true).
+# A taint would also have to be tolerated by every DaemonSet (CSI node, node-exporter, log
+# agent, Cilium) and buys nothing the selector doesn't already give.
+#
+# `${K3S_VERSION}` and `${VM_SSH_KEYS}` are filled in by envsubst (make workers).
+# ----------------------------------------------------------------------------
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: lab-prod
+  namespace: cluster-lab
+  labels:
+    cluster.x-k8s.io/cluster-name: lab
+  annotations:
+    # cluster-autoscaler manages groups that carry these two annotations. `replicas` is
+    # deliberately absent from the spec: if it were set, every `make workers` would reset the
+    # count the autoscaler scaled to. CAPI starts an empty `replicas` at the min-size.
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "2"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "3"
+    # What a new node looks like (used when the autoscaler has no live node to read it from,
+    # e.g. if min-size is ever lowered to 0). CAPMOX doesn't publish capacity itself. These MUST
+    # match the machine template below.
+    capacity.cluster-autoscaler.kubernetes.io/cpu: "2"
+    capacity.cluster-autoscaler.kubernetes.io/memory: "4Gi"
+    capacity.cluster-autoscaler.kubernetes.io/maxPods: "110"
+    # So the autoscaler knows a prod pod WILL FIT here (its node selector).
+    capacity.cluster-autoscaler.kubernetes.io/labels: "platform-lab.io/nonprod=false"
+spec:
+  clusterName: lab
+  selector:
+    matchLabels: {}
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: lab
+    spec:
+      clusterName: lab
+      version: ${K3S_VERSION}
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KThreesConfigTemplate
+          name: lab-prod
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: ProxmoxMachineTemplate
+        name: lab-worker
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KThreesConfigTemplate
+metadata:
+  name: lab-prod
+  namespace: cluster-lab
+spec:
+  template:
+    spec:
+      agentConfig:
+        airGapped: true
+        nodeName: "{{ ds.meta_data.local_hostname }}"
+        nodeLabels:
+          # The control plane is `true`; the namespace selectors of dev / prod key on this label.
+          - platform-lab.io/nonprod=false
+          - platform-lab.io/pool=prod
+          - topology.kubernetes.io/region=lab
+          - topology.kubernetes.io/zone=pve
+        kubeletArgs:
+          # cluster-autoscaler matches Nodes to Machines by this ID.
+          - "provider-id=proxmox://{{ ds.meta_data.instance_id }}"
+          # An agent is kubelet + containerd in one process (~150 MB) plus the DaemonSets.
+          - system-reserved=cpu=100m,memory=256Mi
+          - eviction-hard=memory.available<200Mi,nodefs.available<10%
+      files:
+        - path: /root/.ssh/authorized_keys
+          owner: root:root
+          permissions: "0600"
+          content: "${VM_SSH_KEYS}"
+      # NO GOMEMLIMIT drop-in for k3s-agent: the old pool had GOMEMLIMIT=200MiB, and a soft limit
+      # below the live heap makes the GC run back-to-back (ADR-0015). Measure first, then set.
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxMachineTemplate
+metadata:
+  name: lab-worker
+  namespace: cluster-lab
+spec:
+  template:
+    spec:
+      sourceNode: pve
+      templateID: 9001
+      full: true
+      format: raw
+      pool: capi
+      # The SSD, like the control plane: the template lives there, so the full clone stays in
+      # one thin pool and CAPMOX needs no extra ACL. The pool is small (~49 GB) and shared with
+      # the control plane's disk; thin provisioning means a worker costs what it WRITES (~5 GB),
+      # not its 30 GB. Check `lvs` after the first worker (docs/runbooks/prod-nodes.md): if the
+      # pool is above ~70 %, switch `storage` to hdd-storage (and add its ACL in capmox.tf).
+      storage: local-lvm
+      numSockets: 1
+      # 2 vCPU: the host has 4 threads shared by every VM. Node CPU is ~6 % idle, so the
+      # limit is parallelism per VM, not total (cluster-autoscaler's `cpu` annotation above).
+      numCores: 2
+      # 4 GB: k3s agent + DaemonSets ≈ 0.7 GB, ~3 GB for pods. measure your prod pods (`kubectl top`) before resizing: backend
+      # ~50 MB, db ~50 MB, website ~50 MB per pod.
+      memoryMiB: 4096
+      disks:
+        bootVolume:
+          disk: scsi0
+          sizeGb: 30
+      network:
+        networkDevices:
+          # Bridge = SDN VNet (infra/proxmox/network.tf). VMs are not on the home LAN.
+          - { name: net0, bridge: k8s, model: virtio }
+---
+# Replace a broken worker automatically: a node NotReady for 5 minutes has its Machine deleted
+# and CAPMOX creates a new one. NOT on the control plane (single replica, it would orphan etcd).
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineHealthCheck
+metadata:
+  name: lab-workers
+  namespace: cluster-lab
+spec:
+  clusterName: lab
+  selector:
+    matchExpressions:
+      - key: cluster.x-k8s.io/deployment-name
+        operator: In
+        values: [lab-prod]
+  checks:
+    # Air-gapped join is ~1-2 min after the clone; 10 min is generous.
+    nodeStartupTimeoutSeconds: 600
+    unhealthyNodeConditions:
+      - { type: Ready, status: Unknown, timeoutSeconds: 300 }
+      - { type: Ready, status: "False", timeoutSeconds: 300 }

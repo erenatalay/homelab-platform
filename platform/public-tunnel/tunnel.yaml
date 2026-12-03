@@ -1,0 +1,143 @@
+# ----------------------------------------------------------------------------
+# The public entry: ONE named Cloudflare tunnel, for PROD only (ADR-0028)
+#
+#   cloudflared-prod   → example-prod  : https://example.com          (site)
+#                                        https://api.example.com      (API)
+#
+# dev, test and PR previews are NEVER public: they are reachable only over the tailnet (VPN), through
+# the Tailscale operator (projects/example/envs/*/dev.yaml, `ingress.tailnet`). There is deliberately
+# no dev tunnel here, and infra/cloudflare refuses to plan one.
+#
+# The address is fixed: it belongs to the domain, not to the pod, so a restart no longer changes
+# anything clients have stored. Which hostname goes to which Service is NOT here: the
+# tunnel is "remotely managed", its ingress rules live in Cloudflare and are written in
+# infra/cloudflare/tunnel.tf. The pod only needs its token.
+#
+# The token comes from `make cloudflare-tunnel-secret` (Secret cloudflared-prod-token in this
+# namespace); until it exists the pod waits in CreateContainerConfigError, it doesn't crash-loop.
+#
+# Outbound only: cloudflared dials Cloudflare (QUIC 7844 / HTTPS 443); no port is opened on the home
+# network. Traffic reaches the Services directly, NOT through Traefik: hosts are routed by the
+# tunnel's rules, and rate limiting / WAF happen at Cloudflare's edge, before the tunnel.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: public-tunnel
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflared-prod
+  namespace: public-tunnel
+  labels: { app.kubernetes.io/name: cloudflared-prod }
+spec:
+  # TWO connectors on the same tunnel (ADR-0029): Cloudflare spreads requests over both and keeps
+  # serving when one is restarted, drained or its node is down. Costs ~30Mi more; a second connector
+  # is free. With one replica every rollout and node drain was a public outage.
+  replicas: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: cloudflared-prod }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: cloudflared-prod }
+    spec:
+      # prod priority: when a node is full this is not evicted for dev's pods (it is prod's only door).
+      priorityClassName: platform-prod
+      # One connector per node when there are two (preferred, so a single node still runs both).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: cloudflared-prod }
+      # ── STEP 2 of the worker-pool rollout (ADR-0029, docs/runbooks/prod-nodes.md): uncomment
+      # together with `dedicatedNodes: true` in projects/example/tenant.yaml, so the public entry
+      # lives on the prod workers and a problem on the dev/platform node can't cut prod off.
+      # With no worker yet these pods would stay Pending: keep it commented until two are Ready.
+      # nodeSelector:
+      #   platform-lab.io/nonprod: "false"
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: cloudflared
+          # yamllint disable-line rule:line-length
+          image: docker.io/cloudflare/cloudflared:2026.10.0@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07
+          args:
+            - tunnel
+            - --no-autoupdate
+            - --metrics
+            - 0.0.0.0:2000
+            - run
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: cloudflared-prod-token, key: token }
+          ports:
+            - { name: metrics, containerPort: 2000 }
+          readinessProbe:
+            httpGet: { path: /ready, port: metrics }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+# At most one connector down at a time during a node drain or rollout (needs the 2 replicas above).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cloudflared-prod
+  namespace: public-tunnel
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: cloudflared-prod }
+---
+# Egress allowlist (ADR-0024): cloudflared dials Cloudflare's edge and the two apps. Nothing else.
+# Lives here, not in platform/egress, because that directory is rolled out in phases.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: public-tunnel
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS: cluster CoreDNS (kube-system). Without it nothing resolves — the classic egress outage.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Cloudflare edge: QUIC/HTTP2 on 7844, HTTPS fallback on 443.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # The internet, NOT the private networks: VPC, pods, services, home LAN, tailnet.
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+      ports:
+        - { protocol: UDP, port: 7844 }
+        - { protocol: TCP, port: 7844 }
+        - { protocol: TCP, port: 443 }
+    # The app's pod in prod (8080), and nowhere else (a Service forwards 80 → containerPort;
+    # policy sees the pod port). dev is not reachable from here.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: example-prod }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: hello }
+      ports:
+        - { protocol: TCP, port: 8080 }

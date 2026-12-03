@@ -1,0 +1,36 @@
+# ----------------------------------------------------------------------------
+# SSD tier — prod only, and only within a budget (ADR-0016)
+#
+# `local-lvm` is the SSD: low latency, but SMALL — a 49 GB thin pool that ALSO holds
+# the control plane VM's disk (etcd). If the pool reaches 100% the VM disk and every volume on
+# it return I/O errors: that is the whole cluster, not one app. Hence the guard rails:
+#
+#   - NOT the default class. A PVC reaches this class only by naming it.
+#   - Every namespace has a ResourceQuota on this class (k8s/tenant/templates/namespaces.yaml):
+#     feature/test = 0 bytes (they can never claim SSD, same idea as the PriorityClass rule),
+#     prod = `quota.ssdStorage` in tenant.yaml (a budget well under the free space).
+#   - `make lint` checks that every PVC fits its budget (platform/storage/check-storage.sh).
+#
+# "SSD if it fits, otherwise HDD" is a DESIGN-TIME decision, because Kubernetes has no
+# fallback between classes: a PVC on a full SSD pool just stays Pending. The lint is where
+# the fallback happens — a PVC bigger than the budget fails there and gets `proxmox-disk`.
+# ----------------------------------------------------------------------------
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: proxmox-ssd
+provisioner: csi.proxmox.sinextra.dev
+parameters:
+  # `pvesm status`. Thin-provisioned LVM: a volume only takes the blocks it writes, so
+  # the pool can be OVERCOMMITTED — the budget is what keeps the sum of volumes honest.
+  storage: local-lvm
+  csi.storage.k8s.io/fstype: ext4
+  cache: none
+  # Tells the guest the disk is non-rotational (I/O scheduler, TRIM).
+  ssd: "true"
+
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+# Mandatory, same reason as proxmox-disk: the volume must be created for the node the pod
+# is scheduled on.
+volumeBindingMode: WaitForFirstConsumer

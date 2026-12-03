@@ -1,0 +1,154 @@
+# ----------------------------------------------------------------------------
+# API server audit policy — the answer to "who did what, and when"
+#
+# Without this file RBAC is only half done: you restrict permissions but can't
+# see how they're used. You can't prove afterwards that a secret was read, that
+# someone exec'd into a container, or that a ClusterRoleBinding changed.
+#
+# ── Levels ───────────────────────────────────────────────────────────────
+#   None            don't log
+#   Metadata        who, when, which resource, result — NO body
+#   Request         + request body
+#   RequestResponse + request and response bodies
+#
+# ── The most critical decision: NEVER RequestResponse for secrets ─────────
+# If you pick RequestResponse for `secrets`, secret VALUES are written in plain
+# text to the audit log — and that log goes to VictoriaLogs, gets backed up, becomes
+# readable from Grafana. A log you enabled for security turns into a new
+# surface that leaks secrets. Below, `secrets` get Metadata only.
+#
+# ── Second decision: don't log everything ────────────────────────────────
+# An unfiltered audit log produces gigabytes of lines a day; kubelet watches
+# and leader election leases alone make up most of it. Noise buries the
+# signal and fills the disk. The order below matters: rules are evaluated
+# TOP TO BOTTOM, first match wins.
+# So the "don't log" rules come first, then the general ones.
+# ----------------------------------------------------------------------------
+apiVersion: audit.k8s.io/v1
+kind: Policy
+
+# Write a single record when the response is sent. The alternative is a record
+# per stage (request started / finished) — doubles the volume, adds nothing.
+omitStages:
+  - RequestReceived
+
+rules:
+  # ══ 1. NOISE — don't log ═════════════════════════════════════════════════
+  # These happen dozens of times a second and answer no security question.
+
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+    resources:
+      - group: ""
+        resources: ["endpoints", "services"]
+
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["get", "list", "watch"]
+
+  # Leader election: controllers renew leases several times a second.
+  - level: None
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]
+
+  - level: None
+    nonResourceURLs:
+      - "/healthz*"
+      - "/readyz*"
+      - "/livez*"
+      - "/version"
+      - "/metrics"
+      - "/openapi*"
+
+  # ArgoCD watches constantly — that's its normal operation.
+  # Writes still fall through to the rules below.
+  - level: None
+    users:
+      - "system:serviceaccount:argocd:argocd-application-controller"
+    verbs: ["get", "list", "watch"]
+
+  # Cluster API controllers and cluster-autoscaler watch nonstop as well
+  # (Machines, kubeconfig secrets, nodes). These namespaces have no workloads;
+  # silencing them as a group keeps the list short when a provider is added.
+  # Their writes (Machine changes from VM create/delete) are logged below.
+  - level: None
+    userGroups:
+      - "system:serviceaccounts:capi-system"
+      - "system:serviceaccounts:capi-k3s-bootstrap-system"
+      - "system:serviceaccounts:capi-k3s-control-plane-system"
+      - "system:serviceaccounts:capmox-system"
+      - "system:serviceaccounts:capi-ipam-in-cluster-system"
+      # The monitoring stack (VictoriaMetrics operator, vmagent, vlagent)
+      # discovers targets and pods by watching, all the time.
+      - "system:serviceaccounts:monitoring"
+    verbs: ["get", "list", "watch"]
+  - level: None
+    users:
+      - "system:serviceaccount:kube-system:cluster-autoscaler-clusterapi-cluster-autoscaler"
+    verbs: ["get", "list", "watch"]
+
+  # ══ 2. RED LINES — log with full body ════════════════════════════════════
+
+  # exec and port-forward: only the `oncall` role has them in RBAC. When used,
+  # WHICH POD and BY WHOM — full record. It's the only way to make the
+  # "break-glass" permission traceable.
+  - level: RequestResponse
+    resources:
+      - group: ""
+        resources: ["pods/exec", "pods/portforward", "pods/attach"]
+
+  # RBAC changes: the main path to privilege escalation. When a
+  # ClusterRoleBinding is added we want to see it with its body.
+  - level: RequestResponse
+    resources:
+      - group: "rbac.authorization.k8s.io"
+        resources: ["*"]
+
+  # Admission policies (ValidatingAdmissionPolicy + bindings, platform/policy/)
+  # and webhooks live in this group. Deleting a binding is turning protection
+  # off; tampering with webhooks is the quietest way to disable all admission
+  # control.
+  - level: RequestResponse
+    resources:
+      - group: "admissionregistration.k8s.io"
+        resources: ["*"]
+
+  # ══ 3. SECRETS — Metadata, NEVER the body ════════════════════════════════
+  # We want "who read it", not the value. Rationale at the top of the file.
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets"]
+      - group: ""
+        resources: ["serviceaccounts/token"]
+      - group: "external-secrets.io"
+        resources: ["*"]
+
+  # ══ 4. WORKLOAD CHANGES ═════════════════════════════════════════════════
+  # Who deployed/deleted what. NO body: the manifest is already in Git,
+  # repeating it adds nothing and inflates the volume.
+  - level: Metadata
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+    resources:
+      - group: ""
+        resources: ["pods", "services", "configmaps", "persistentvolumeclaims",
+                    "namespaces", "nodes"]
+      - group: "apps"
+      - group: "batch"
+      - group: "networking.k8s.io"
+      - group: "argoproj.io"
+      - group: "policy"
+
+  # ══ 5. EVERYTHING ELSE ═══════════════════════════════════════════════════
+  # Writes only. Reads aren't logged here: the volume/value trade-off doesn't
+  # pay off, and critical reads (secrets) are already caught above.
+  - level: Metadata
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+
+  # Rejected requests are logged regardless of level (403s). That's the first
+  # sign of reconnaissance behaviour.
+  - level: Metadata
+    omitStages:
+      - RequestReceived

@@ -1,0 +1,41 @@
+# YAML style check. The goal isn't aesthetics: an indentation error in a
+# Kubernetes manifest can silently produce the wrong resource.
+extends: default
+
+rules:
+  line-length:
+    max: 120
+    level: warning
+
+  # Single-line flow style like `{ enabled: false }` is used on purpose:
+  # a setting that would take three lines is easier to read on one.
+  braces:
+    max-spaces-inside: 1
+
+  # cloud-init files MUST start with `#cloud-config` — adding a space
+  # makes the file invalid. That's why this rule is only a warning.
+  comments:
+    require-starting-space: false
+    min-spaces-from-content: 1
+  comments-indentation: disable
+
+  truthy:
+    # In GitHub Actions the `on:` key is parsed as a YAML boolean.
+    check-keys: false
+
+  document-start: disable
+
+  indentation:
+    spaces: 2
+    indent-sequences: consistent
+
+ignore: |
+  # Application code (NestJS, Next.js, the Expo app and their node_modules) is not infrastructure YAML.
+  app/
+  infra/proxmox/.terraform/
+  infra/cloudflare/.terraform/
+  # Helm templates: `{{ }}` is not plain YAML. They are validated by rendering
+  # with `helm template` and feeding kubeconform — `make lint` and
+  # `make tenant-check` do that.
+  k8s/chart/templates/
+  k8s/tenant/templates/

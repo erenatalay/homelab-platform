@@ -1,0 +1,56 @@
+# ── example ─────────────────────────────────────────────────────────────────
+# The example project: one tiny service (app/example/hello) in two environments. Copy this
+# directory to start your own project (projects/README.md); nothing else in the repo names it.
+project: example
+displayName: "Example"
+
+owner:
+  team: example
+  contact: "platform@example.test"
+
+# One environment per Git branch (ADR-0027): a push to `dev` builds and rolls out dev, a push to
+# `main` builds and rolls out prod. Each environment's ArgoCD Applications read their values from
+# the branch named in `targetRevision`, and ci.yml bumps only the env files of the branch it runs on.
+environments:
+  dev:
+    psa: baseline
+    policyMode: audit
+    autoSync: true
+    targetRevision: dev
+    # hello 128Mi (memory limit) + one rolling-update surge pod, with room to spare.
+    quota: { requestsCpu: "500m", requestsMemory: 512Mi, limitsMemory: 1Gi, pods: "6", pvc: "2" }
+  # The strict guards: restricted pod security, admission policies enforced, prod priority
+  # (it preempts nonprod pods when a node is full).
+  prod:
+    tier: prod
+    psa: restricted
+    policyMode: enforce
+    autoSync: true
+    targetRevision: main
+    # Pin every prod pod to the prod worker pool (infra/capi/workers.yaml, ADR-0029). Turn on ONLY
+    # after `make workers` has produced Ready nodes labelled platform-lab.io/nonprod=false; with no
+    # worker yet, all of prod would stay Pending.
+    dedicatedNodes: false
+    quota: { requestsCpu: "1", requestsMemory: 1Gi, limitsMemory: 2Gi, pods: "10", pvc: "4" }
+
+# Each service has a `path:` (its code directory); without one it would be app/<name>/. The name is
+# also the image: ghcr.io/<repo>/<name>. CI, promote and PR previews read this list from the repo.
+services:
+  - name: hello
+    path: app/example/hello
+
+# A PostgreSQL per environment (CloudNativePG, ADR-0023). Off in the example. To use it:
+#   1. `make db-password ENV=dev PROJECT=example` (and ENV=prod) — BEFORE the push that enables it;
+#   2. set `enabled: true`, list the services that connect under `clients`;
+#   3. the app reads DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD (k8s/tenant/templates/database.yaml).
+database:
+  enabled: false
+  name: example-db
+  environments: [dev, prod]
+  clients: [hello]
+  instances: 1
+  storageSize: 2Gi
+  storageClass: proxmox-disk
+  passwordFromVault: true
+
+previews: { enabled: false }

@@ -1,0 +1,29 @@
+# Headlamp (read-only cluster UI): it only talks to the kube-apiserver on behalf of the logged-in
+# token. No internet (plugin manager off), no peers. The tailnet proxy reaching it is ingress, so
+# it isn't listed here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: headlamp
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS: cluster CoreDNS (kube-system).
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # kube-apiserver. Policies see the address AFTER kube-proxy's DNAT (node IP :6443); the
+    # ClusterIP entry covers CNIs that evaluate before it.
+    - to:
+        - ipBlock: { cidr: 10.10.1.0/24 }
+      ports:
+        - { protocol: TCP, port: 6443 }
+    - to:
+        - ipBlock: { cidr: 10.96.0.1/32 }
+      ports:
+        - { protocol: TCP, port: 443 }

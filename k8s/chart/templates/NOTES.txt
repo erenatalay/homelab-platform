@@ -1,0 +1,13 @@
+{{ .Chart.Name }} installed.
+
+  Version: {{ .Values.image.tag | default .Chart.AppVersion }}
+  Image  : {{ include "service.image" . }}
+  Env    : {{ .Release.Namespace }}
+  Chart  : {{ .Chart.Name }}-{{ .Chart.Version }}
+
+Check the running version:
+  kubectl -n {{ .Release.Namespace }} get deploy {{ include "service.fullname" . }} \
+    -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+Release history:
+  helm -n {{ .Release.Namespace }} history {{ .Release.Name }}

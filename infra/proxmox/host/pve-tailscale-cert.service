@@ -1,0 +1,9 @@
+[Unit]
+Description=Install/renew the Tailscale (Let's Encrypt) certificate for the Proxmox web/API
+After=network-online.target tailscaled.service pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/pve-tailscale-cert
+ExecStart=/usr/local/sbin/pve-tailscale-cert

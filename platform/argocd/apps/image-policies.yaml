@@ -1,0 +1,22 @@
+# Which images must carry which signature (platform/image-policies), enforced by the
+# policy-controller from image-verification.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: image-policies
+  namespace: argocd
+  annotations:
+    # After the controller and its CRDs (-16), before the tenants (0).
+    argocd.argoproj.io/sync-wave: "-15"
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/image-policies
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cosign-system
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [ServerSideApply=true, SkipDryRunOnMissingResource=true]

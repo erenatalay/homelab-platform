@@ -1,0 +1,160 @@
+name: pr
+
+# PRs opened against main or dev (ADR-0027): the shared checks, plus a PREVIEW (feature)
+# environment per PR labeled `preview` (ADR-0021):
+# https://<previewHost>-<PR no>.<tailnet>.ts.net (previewHost: projects/*/tenant.yaml)
+#
+# This workflow only builds the PR's images and posts the link. It never touches the cluster and
+# commits to no branch: ArgoCD discovers the PR itself through the GitHub API
+# (k8s/tenant/templates/previews.yaml), deploys `pr-<no>-sha-<head sha>` and deletes everything
+# when the PR closes.
+#
+#   pr-<no>-sha-<sha>  specific to the PR's head commit, immutable — what the preview runs
+#   pr-<no>            latest state of this PR (overwritten on every push)
+
+on:
+  pull_request:
+    branches: [main, dev]
+    # `labeled`: adding the `preview` label to an open PR builds its image without a new push.
+    types: [opened, synchronize, reopened, labeled]
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+
+# Cancel the older run on consecutive pushes to the same PR: only the last commit matters.
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+
+  # Same service list as ci.yml (projects/*/tenant.yaml + <path>/Dockerfile).
+  services:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.s.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        run: echo "services=$(.github/scripts/services.sh)" >> "$GITHUB_OUTPUT"
+
+  build-preview:
+    needs: [checks, services]
+    # Only PRs labeled `preview` (opt-in, ADR-0021): an image per PR would eat the 500 MB registry
+    # quota and every one gets an environment (~150 MB RAM each).
+    # PRs from forks get no packages:write on GITHUB_TOKEN, and fork code must never be built into
+    # an image that then runs in the cluster. Fork PRs still go through `checks`.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'preview') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PR_TAG: pr-${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.services.outputs.services) }}
+    steps:
+      # Build the PR's head commit, not GitHub's merge commit: the preview ApplicationSet deploys
+      # `pr-<no>-sha-<head sha>`, so the tag must be exactly what that sha contains.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The code directory comes from the service's `path:` in tenant.yaml (default app/<name>).
+      - name: Find the code directory
+        id: dir
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: echo "dir=$(.github/scripts/services.sh --dir "$SERVICE")" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ steps.dir.outputs.dir }}/Dockerfile
+          push: true
+          build-args: |
+            APP_VERSION=${{ env.PR_TAG }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ env.PR_TAG }}
+            ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ env.PR_TAG }}-sha-${{ env.HEAD_SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.HEAD_SHA }}
+            org.opencontainers.image.version=${{ env.PR_TAG }}
+          # No SBOM/provenance attestations and no signature on preview images: they are throwaway
+          # (deleted with the PR, swept after 7 days) and run only in preview namespaces, which the
+          # signature webhook does not cover (ADR-0021). They would also count against the 500 MB.
+          sbom: false
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.service }}
+          # PRs only READ the cache: don't overwrite main's cache with half-finished layers.
+
+      # Same gate as ci.yml: a fixable CRITICAL stops the preview too.
+      - name: Trivy — gate (fixable CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # yamllint disable-line rule:line-length
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ env.PR_TAG }}-sha-${{ env.HEAD_SHA }}
+          skip-setup-trivy: true
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: "1"
+
+  # Posts (or updates) a single comment with the preview link. The URL is derived from the PR
+  # number, so it's known before ArgoCD finishes deploying.
+  preview-link:
+    needs: build-preview
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Post the preview link on the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          TAILNET_DOMAIN: ${{ vars.TAILNET_DOMAIN }}
+        run: |
+          MARKER="<!-- preview-link -->"
+          # One link per service with a `previewHost` in a project that has previews enabled.
+          URLS=$(for t in projects/*/tenant.yaml; do
+                   yq -e '.previews.enabled' "$t" >/dev/null 2>&1 || continue
+                   yq -N '.services[] | select(.previewHost) | .previewHost' "$t"
+                 done | sed "s|.*|https://&-${PR}.${TAILNET_DOMAIN:-your-tailnet.ts.net}|")
+          [ -n "$URLS" ] || { echo "no service defines previewHost; no link posted"; exit 0; }
+          BODY="${MARKER}
+          **Preview:** $(echo "$URLS" | paste -sd ' ' -)
+
+          Commit \`${SHA:0:7}\` · image \`pr-${PR}-sha-${SHA:0:7}…\` · tailnet only.
+          ArgoCD deploys it in ~2 minutes; closing the PR deletes the environment (and its disk)."
+
+          ID=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+                 --jq ".[] | select(.body | startswith(\"$MARKER\")) | .id" | head -1)
+          if [ -n "$ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$ID" -f body="$BODY" > /dev/null
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -f body="$BODY" > /dev/null
+          fi
+          echo "$URLS" >> "$GITHUB_STEP_SUMMARY"

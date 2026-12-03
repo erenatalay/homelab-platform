@@ -1,0 +1,174 @@
+# ----------------------------------------------------------------------------
+# victoria-metrics-k8s-stack — metrics, logs and alerting in one chart (ADR-0014)
+#
+# Replaces kube-prometheus-stack + loki-stack (2-3 GB idle) with, idle:
+#   vm-operator        ~40 MB   turns ServiceMonitor/PrometheusRule into VM objects
+#   vmsingle           ~80 MB   metrics storage + query (Prometheus-compatible API)
+#   vmagent            ~40 MB   scraping
+#   vmalert           ~20 MB   metric rules (MetricsQL) AND log rules (LogsQL)
+#   vmauth (internal)  ~15 MB   routes vmalert's queries: logs → vlsingle, rest → vmsingle
+#   alertmanager       ~25 MB
+#   vlsingle           ~50 MB   VictoriaLogs: log storage + query
+#   vlagent            ~30 MB   per node: container logs → vlsingle
+#   kube-state-metrics ~30 MB
+#   node-exporter      ~15 MB   per node
+#   grafana            0        replicas: 0, `make grafana` when needed;
+#                               vmsingle/vlsingle have their own UI (vmui)
+#
+# Our own objects stay as they were: the service chart still renders a
+# ServiceMonitor and slo-rules.yaml is still a PrometheusRule — the operator
+# converts both (disable_prometheus_converter: false). Nothing in the apps changed.
+#
+# Fixed names (fullnameOverride) so the Services are predictable:
+#   vmsingle-vm:8428  vlsingle-vm:9428  vmalertmanager-vm:9093
+# ----------------------------------------------------------------------------
+fullnameOverride: vm
+
+victoria-metrics-operator:
+  enabled: true
+  operator:
+    disable_prometheus_converter: false
+  env:
+    - { name: GOMEMLIMIT, value: 150MiB }
+  resources:
+    requests: { cpu: 20m, memory: 64Mi }
+    limits: { memory: 192Mi }
+
+# The upstream rule set (kubernetes-mixin) is ~200 alerts written for large
+# clusters; half of them watch components k3s doesn't run as pods
+# (kube-scheduler, controller-manager, etcd). Our alerts are in
+# platform/monitoring/slo-rules.yaml and cover what this cluster can break.
+defaultRules:
+  create: false
+
+# The default dashboards are ~40 large ConfigMaps. They cost nothing in a pod,
+# but every ConfigMap sits in etcd AND in the API server's watch cache (memory).
+# Our SLO dashboard is in platform/monitoring/dashboards/.
+defaultDashboards:
+  enabled: false
+
+vmsingle:
+  enabled: true
+  spec:
+    retentionPeriod: 15d
+    extraArgs:
+      # VictoriaMetrics sizes its caches from the container limit; 40% leaves
+      # headroom for queries and the Go heap instead of growing the cache into
+      # the limit. (At 50% of a 384 Mi limit it was OOM-killed 192 times.)
+      memory.allowedPercent: "40"
+    # MEASURED: killed by the kernel at 384 Mi with anon-rss 390 MB. 768 Mi is a first
+    # guess with 2x headroom — tune from `kubectl top` once it stays up (ADR-0015).
+    resources:
+      requests: { cpu: 50m, memory: 192Mi }
+      limits: { memory: 768Mi }
+    storage:
+      accessModes: [ReadWriteOnce]
+      resources: { requests: { storage: 5Gi } }
+
+vmagent:
+  enabled: true
+  spec:
+    scrapeInterval: 30s
+    # MEASURED: 147-157 Mi steady, killed at the old 192 Mi limit 224 times.
+    resources:
+      requests: { cpu: 20m, memory: 128Mi }
+      limits: { memory: 384Mi }
+
+vmalert:
+  enabled: true
+  spec:
+    evaluationInterval: 30s
+    # One vmalert for both kinds of rules: groups with `type: vlogs`
+    # (platform/monitoring/audit-rules.yaml) are LogsQL and go through the
+    # internal vmauth to VictoriaLogs; everything else is MetricsQL.
+    resources:
+      requests: { cpu: 10m, memory: 32Mi }
+      limits: { memory: 128Mi }
+
+# The internal vmauth the chart puts in front of vmalert (see vmalert above).
+internal:
+  vmauth:
+    spec:
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 64Mi }
+
+alertmanager:
+  enabled: true
+  spec:
+    resources:
+      requests: { cpu: 10m, memory: 24Mi }
+      limits: { memory: 96Mi }
+  config:
+    route:
+      # Group alerts first: if 20 pods go down at once, 1 notification, not 20.
+      group_by: ["alertname", "namespace"]
+      group_wait: 30s
+      repeat_interval: 4h
+      receiver: "default"
+      routes:
+        - matchers: ['severity="critical"']
+          receiver: "default"
+          repeat_interval: 1h
+    receivers:
+      - name: "default"
+        # No webhook in the lab; in reality Slack/PagerDuty is wired here.
+        webhook_configs: []
+
+# ── Logs ──────────────────────────────────────────────────────────────────
+vlsingle:
+  enabled: true
+  spec:
+    retentionPeriod: 7d # the lab disk is small
+    # MEASURED: 193 Mi (limit was 256 Mi, 75% full at idle).
+    resources:
+      requests: { cpu: 20m, memory: 160Mi }
+      limits: { memory: 512Mi }
+    storage:
+      accessModes: [ReadWriteOnce]
+      resources: { requests: { storage: 5Gi } }
+
+vlagent:
+  enabled: true
+  spec:
+    # Reads every container's log from the node (/var/log/pods) and sends it to
+    # vlsingle with namespace/pod/container fields. The API server audit log
+    # gets in the same way: platform/logging/ prints it to a container's stdout.
+    k8sCollector:
+      enabled: true
+    resources:
+      requests: { cpu: 10m, memory: 48Mi }
+      limits: { memory: 192Mi }
+
+# ── Exporters ─────────────────────────────────────────────────────────────
+kube-state-metrics:
+  enabled: true
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 128Mi }
+
+prometheus-node-exporter:
+  enabled: true
+  resources:
+    requests: { cpu: 10m, memory: 16Mi }
+    limits: { memory: 64Mi }
+
+# k3s runs these inside its own process, not as pods with a Service to scrape.
+# Left on, each would be a target that is always down.
+kubeControllerManager: { enabled: false }
+kubeScheduler: { enabled: false }
+kubeEtcd: { enabled: false }
+kubeProxy: { enabled: false }
+
+# ── Grafana: installed, not running ───────────────────────────────────────
+# Dashboards and datasources are provisioned, so `make grafana` (scale to 1)
+# gives a ready Grafana in ~20 s. The monitoring Application ignores this
+# Deployment's replica count, so ArgoCD doesn't scale it back down while in use.
+grafana:
+  enabled: true
+  replicas: 0
+  defaultDashboardsTimezone: browser
+  adminPassword: "" # in reality comes from External Secrets/Vault, never plain text here
+  resources:
+    requests: { cpu: 20m, memory: 96Mi }
+    limits: { memory: 256Mi }

@@ -1,0 +1,95 @@
+# ----------------------------------------------------------------------------
+# Interfaces reachable only from the tailnet
+#
+# These use `ingressClassName: tailscale` — so they NEVER go through
+# Traefik. The operator creates a separate tailnet machine for each
+# and gives it its own name/IP.
+#
+# Result: these interfaces have no port on the public IP. To someone looking
+# from outside, ArgoCD and Grafana DON'T EXIST on this cluster.
+#
+# The alternative was putting them behind Traefik with authentication
+# in front. The tailnet path is simpler: identity is already solved at the
+# VPN layer, and there's no risk of a misconfigured auth rule.
+#
+# TLS: the operator obtains the tailnet certificate itself (MagicDNS +
+# Let's Encrypt). cert-manager isn't involved here.
+# ----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: argocd-tailnet
+  namespace: argocd
+  annotations:
+    # Machine name on the tailnet. Access: https://argocd.<tailnet>.ts.net
+    tailscale.com/hostname: argocd
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: argocd-server
+      port:
+        name: http
+  tls:
+    - hosts:
+        - argocd
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: grafana-tailnet
+  namespace: monitoring
+  annotations:
+    tailscale.com/hostname: grafana
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      # Runs at 0 replicas when idle: `make grafana` starts it (platform/monitoring/values.yaml).
+      name: monitoring-grafana
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - grafana
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: logs-tailnet
+  namespace: monitoring
+  annotations:
+    # Access: https://logs.<tailnet>.ts.net/select/vmui
+    tailscale.com/hostname: logs
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      # VictoriaLogs' own UI (vmui): log search without waking Grafana (~150 MB).
+      # Needs vlsingle-vm running: `kubectl -n monitoring scale deploy/vlsingle-vm --replicas=1`.
+      name: vlsingle-vm
+      port:
+        number: 9428
+  tls:
+    - hosts:
+        - logs
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: headlamp-tailnet
+  namespace: headlamp
+  annotations:
+    # Access: https://headlamp.<tailnet>.ts.net — log in with `make headlamp-token`.
+    tailscale.com/hostname: headlamp
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      # Read-only live cluster UI (platform/argocd/apps/headlamp.yaml).
+      name: headlamp
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - headlamp

@@ -1,0 +1,123 @@
+# ----------------------------------------------------------------------------
+# Cilium — the cluster's CNI, NetworkPolicy engine and flow recorder (ADR-0025)
+#
+# Replaces k3s's flannel + kube-router NetworkPolicy. What we gain is Hubble: every flow with pod
+# identity, verdict and drop reason — the in-cluster equivalent of VPC Flow Logs. Before this, a
+# pod blocked by an egress allowlist was dropped silently and nobody could tell.
+#
+# HOW IT IS INSTALLED — not by ArgoCD at first. ArgoCD itself needs pod networking, so the CNI has
+# to exist before it. k3s's helm-controller installs this HelmChart object (`bootstrap: true` makes
+# the install Job run on the host network, before any CNI is up). For a NEW cluster the same
+# manifest is embedded in infra/capi/cluster.yaml (check-network.py fails if the two copies
+# differ); for the EXISTING cluster follow docs/runbooks/cni-migration.md (in-place migration).
+# Once running, an ArgoCD Application may adopt it (platform/cilium/application.yaml, added
+# AFTER the migration — adding it earlier would install Cilium on a flannel cluster and cut it).
+#
+# Every value below has a reason; none is a default copied from a tutorial.
+# ----------------------------------------------------------------------------
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: cilium
+  namespace: kube-system
+spec:
+  repo: https://helm.cilium.io/
+  chart: cilium
+  version: 1.19.8
+  targetNamespace: kube-system
+  bootstrap: true
+  valuesContent: |-
+    # The API server through kube-vip: the agent must reach it before any Service exists, so it
+    # can't use the in-cluster `kubernetes` Service. Address plan: infra/check-network.py (api_vip).
+    k8sServiceHost: 10.10.1.5
+    k8sServicePort: 6443
+
+    # Keep the pod network we already have. k3s allocates a /24 per node out of cluster-cidr
+    # (10.244.0.0/16, infra/capi/cluster.yaml); `kubernetes` IPAM hands those out instead of
+    # inventing a second pool, so nothing in the address plan changes.
+    ipam:
+      mode: kubernetes
+    routingMode: tunnel
+    tunnelProtocol: vxlan
+    # Pod traffic to anywhere outside the pod CIDR is masqueraded to the node IP — the same thing
+    # flannel did. The Proxmox firewall rules (`cluster-net` source) and the CSI controller depend on it.
+    ipv4NativeRoutingCIDR: 10.244.0.0/16
+    enableIPv4Masquerade: true
+
+    # DECIDED BY THE REHEARSAL (infra/cilium-lab): false keeps kube-proxy and changes the least. If
+    # egress policies that name a Service's pods break under it, the rehearsal says so and this
+    # becomes true together with `disable-kube-proxy` in the k3s config.
+    kubeProxyReplacement: false
+
+    # Our egress allowlists use `ipBlock` for the API server and the VPC (10.10.1.0/24). Cilium
+    # does NOT match nodes by CIDR unless asked — without this every platform policy that reaches
+    # the API server (ESO, ArgoCD, CNPG, monitoring...) would silently drop.
+    policyCIDRMatchMode: nodes
+
+    # LoadBalancer addresses belong to kube-vip (Traefik .200, vpc-dns .53 via annotation). Cilium's
+    # own LB IPAM is on by default; with no pool defined it would idle, but two things able to hand
+    # out the same Service IP is a conflict waiting for the day somebody defines a pool.
+    enableLBIPAM: false
+
+    # No L7 policy and no Gateway API here: the embedded Envoy would cost memory for nothing.
+    envoy:
+      enabled: false
+    l7Proxy: false
+
+    operator:
+      replicas: 1
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        limits: { memory: 192Mi }
+
+    # NOT MEASURED YET. Typical for a one-node cluster: agent 180-250 MiB, relay ~40 MiB. The node
+    # has ~0 headroom (96%), so measure on day one: `kubectl -n kube-system top pod -l k8s-app=cilium`,
+    # and set the limit to >= 1.5x the live use (the rule from ADR-0015).
+    resources:
+      requests: { cpu: 50m, memory: 200Mi }
+      limits: { memory: 512Mi }
+
+    hubble:
+      enabled: true
+      relay:
+        enabled: true
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { memory: 128Mi }
+      # No UI: another ~50 MiB. `hubble observe` (in the agent pod) and VictoriaLogs are enough.
+      ui:
+        enabled: false
+      # Flow logs to STDOUT: the existing vlagent ships container logs to VictoriaLogs, so the flow
+      # log needs no extra component. The filters keep the volume sane:
+      #   allow  every drop anywhere; everything to/from the application namespaces; anything
+      #          leaving for the internet (reserved:world)
+      #   deny   kube-system chatter, and monitoring's scrapes (30 s x every pod) unless dropped
+      # Check the log volume after the first day and tighten.
+      export:
+        static:
+          enabled: true
+          filePath: stdout
+          fieldMask:
+            - time
+            - verdict
+            - drop_reason_desc
+            - traffic_direction
+            - is_reply
+            - IP
+            - l4
+            - source.namespace
+            - source.pod_name
+            - destination.namespace
+            - destination.pod_name
+          allowList:
+            - '{"verdict":["DROPPED","ERROR"]}'
+            - '{"source_pod":["example-dev/"]}'
+            - '{"destination_pod":["example-dev/"]}'
+            - '{"destination_label":["reserved:world"]}'
+          denyList:
+            - '{"source_pod":["kube-system/"],"destination_pod":["kube-system/"]}'
+            - '{"source_pod":["monitoring/"],"verdict":["FORWARDED"]}'
+
+    prometheus:
+      enabled: false
+    rollOutCiliumPods: true

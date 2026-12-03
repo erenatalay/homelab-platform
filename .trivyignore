@@ -1,0 +1,12 @@
+# Accepted Trivy findings — the ONLY way past the security gate (ADR-0019).
+#
+# The gate (checks.yml, ci.yml) fails on a leaked secret or on a CRITICAL vulnerability that
+# already has a fix. When a finding is a false positive, or the fix can't ship yet, add it here:
+#
+#   <ID> exp:<YYYY-MM-DD>   # why it is accepted, who decided, what removes it
+#
+# `exp:` is mandatory in this repo: an exception without an expiry becomes permanent by default.
+# After the date Trivy ignores the line and the gate blocks again.
+#
+# Example:
+#   CVE-2026-12345 exp:2026-11-30   # transitive via next; fixed in next 16.4, upgrade tracked in #42

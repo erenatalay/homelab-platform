@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# One file per tier (Flux-style layout: each unit is a plain Kustomization the
+# ArgoCD `storage` Application points at). A new tier = a new file listed here.
+# csi-secret.example.yaml is deliberately NOT here: it's an example file, applied by hand.
+resources:
+  - classes/hdd.yaml
+  - classes/ssd.yaml

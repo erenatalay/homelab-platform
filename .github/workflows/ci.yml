@@ -1,0 +1,342 @@
+name: ci
+
+# One environment per branch (ADR-0027, replaces ADR-0018's "main → dev/test, promote → prod"):
+#
+#   push to dev   → images built (1.0.<run>), signed, the tag written into every env file whose
+#                   environment tracks `dev` (projects/*/tenant.yaml targetRevision) → dev
+#   push to main  → the same for the environments tracking `main` → prod; plus the Git tag
+#                   v<version>, the GitHub Release and the chart's appVersion
+#
+# Each environment's ArgoCD Applications read their values from their own branch, so a bot commit
+# on dev can never move prod. Usual flow: work on dev, then merge dev into main. promote.yml stays
+# for ROLLING BACK prod (or pinning it) to an earlier version built on main.
+#
+# PRs opened against main or dev run only the checks: pr.yml.
+#
+# CI NEVER touches the cluster. No `kubectl`, no cluster credentials.
+# Git is the single source of truth; ArgoCD applies it.
+#
+# The image is signed keyless by this file on the branch it ran on (cosign, GitHub OIDC). The
+# cluster accepts ci.yml@main and ci.yml@dev (platform/image-policies/ci-signed.yaml); promote.yml
+# accepts ONLY ci.yml@main for prod. Rename this file or a branch → change both places.
+
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+# One run per branch at a time. Two quick pushes would otherwise both reach the "bump the tag"
+# step and race to push a bot commit: the second is rejected (non-fast-forward). `false` = the
+# newer run WAITS instead of cancelling a release that is already half done.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+
+jobs:
+  # The ONE place the version is computed: MAJOR.MINOR from the VERSION file (edit it to bump
+  # 1.0 -> 1.1 / 2.0) + the run counter as PATCH, which GitHub increments by itself and never
+  # resets: 1.0.41, 1.0.42, ... Every job below reads it from here instead of rebuilding it.
+  # The service list comes from here too (projects/*/tenant.yaml + <path>/Dockerfile): a new
+  # service is built, released and cleaned up without editing this file.
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      services: ${{ steps.v.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          echo "version=$(tr -d '[:space:]' < VERSION).${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "services=$(.github/scripts/services.sh)" >> "$GITHUB_OUTPUT"
+
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+
+  # ---------------------------------------------------------------------
+  # main → prod, dev → dev
+  # ---------------------------------------------------------------------
+  build:
+    needs: [checks, version]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # For keyless signing: cosign proves its identity with GitHub's OIDC
+      # token. There is NO private key to store — and none to leak.
+      id-token: write
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.version.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # All services share one version (MAJOR.MINOR from VERSION, PATCH = run counter).
+      # One repo, one version (from the `version` job) — a single answer to "what's running".
+      # The code directory comes from the service's `path:` in tenant.yaml (default app/<name>).
+      - name: Find the code directory
+        id: dir
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: echo "dir=$(.github/scripts/services.sh --dir "$SERVICE")" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ steps.dir.outputs.dir }}/Dockerfile
+          push: true
+          build-args: |
+            APP_VERSION=${{ needs.version.outputs.version }}
+            GIT_BRANCH=${{ github.ref_name }}
+          # Two tags, NO "latest".
+          tags: |
+            ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ needs.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+          # SBOM: what's inside the image. When a new CVE lands, "do we ship
+          # this package?" should take seconds, not hours.
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - uses: sigstore/cosign-installer@v3
+
+      # Sign the DIGEST, not the tag. A tag can later be moved to another
+      # image; the digest is the content itself.
+      - name: Sign the image (keyless)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # A filesystem scan doesn't see the base image; most vulnerabilities
+      # come from the base image.
+      - name: Trivy — image scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # yamllint disable-line rule:line-length
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ needs.version.outputs.version }}
+          format: table
+          output: trivy-image.txt
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      # Run summary instead of the Security tab: see checks.yml.
+      - name: Write the Trivy report to the summary
+        if: always()
+        run: |
+          {
+            echo "### Trivy — ${{ matrix.service }} image"
+            echo '```'
+            cat trivy-image.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # THE GATE (ADR-0019). A CRITICAL vulnerability that already has a fix fails this job, so
+      # `release` never runs: the image stays in the registry but reaches no environment, gets no
+      # Git tag, and promote.yml refuses it (it requires the tag). Unfixed CVEs don't block — there
+      # is nothing to upgrade to — and HIGH stays report-only above: blocking every release the day
+      # a HIGH is published teaches people to switch the scanner off. A finding you accept goes
+      # into .trivyignore with a reason and an expiry date.
+      - name: Trivy — gate (fixable CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # yamllint disable-line rule:line-length
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}:${{ needs.version.outputs.version }}
+          skip-setup-trivy: true
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: "1"
+
+  release:
+    needs: [build, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Read the digest of the image `build` pushed and signed.
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only the environments that track THIS branch (tenant.yaml `targetRevision`, ADR-0027):
+      # on dev → dev.yaml, on main → prod.yaml. preview.yaml belongs to pr.yml. Their autoSync is ON,
+      # so ArgoCD rolls the commit out. The chart's appVersion moves on main only: written on both
+      # branches it would conflict on every dev → main merge.
+      # The DIGEST goes next to the tag: the cluster runs exactly the image that was signed (the
+      # signature webhook verifies that digest), and a re-pushed tag can't change what runs.
+      - name: Bump the version of this branch's environments
+        id: bump
+        env:
+          SERVICES: ${{ needs.version.outputs.services }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          envs=""
+          for svc in $(jq -r '.[]' <<< "$SERVICES"); do
+            image="${{ env.REGISTRY }}/${{ github.repository }}/$svc:$VERSION"
+            digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::could not read the digest of $image: $digest"; exit 1; }
+            for file in projects/*/envs/"$svc"/*.yaml; do
+              env=$(basename "$file" .yaml)
+              [ "$env" = preview ] && continue
+              [ "$(.github/scripts/services.sh --revision "$file")" = "$BRANCH" ] || continue
+              sed -i "s|^  tag: .*|  tag: \"$VERSION\"|; s|^  digest: .*|  digest: \"$digest\"|" "$file"
+              git add "$file"
+              case " $envs " in *" $env "*) ;; *) envs="$envs $env" ;; esac
+            done
+          done
+          if [ "$BRANCH" = main ]; then
+            sed -i "s|^appVersion: .*|appVersion: \"$VERSION\"|" k8s/chart/Chart.yaml
+            git add k8s/chart/Chart.yaml
+          fi
+          echo "envs=${envs# }" >> "$GITHUB_OUTPUT"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --quiet && echo "no changes" && exit 0
+
+          # [skip ci]: this commit must not start a new run, or we loop forever.
+          git commit -m "chore(release): $(jq -r 'join(" + ")' <<< "$SERVICES") $VERSION [skip ci]"
+          # Another bot commit may have landed since checkout; replay ours on top of it.
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push
+
+      # Tag and Release mark what went to PROD: main only. promote.yml rolls back to these tags.
+      - name: Version tag
+        if: github.ref == 'refs/heads/main'
+        env:
+          SERVICES: ${{ needs.version.outputs.services }}
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          git tag -a "v$VERSION" -m "$(jq -r 'join(" + ")' <<< "$SERVICES") v$VERSION"
+          git push origin "v$VERSION"
+
+      - name: GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVICES: ${{ needs.version.outputs.services }}
+          REPO: ${{ github.repository }}
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          images=$(jq -r --arg r "$REPO" --arg v "$VERSION" '.[] | "- `\($r)/\(.):\($v)`"' <<< "$SERVICES")
+          gh release create "v$VERSION" \
+            --title "v$VERSION" \
+            --notes "**Images**
+          $images
+
+          Commit: ${{ github.sha }}
+
+          **prod** updated; ArgoCD applies it within a few minutes.
+          To roll back: Actions → promote → an earlier version." \
+            --generate-notes
+
+      - name: Summary
+        env:
+          SERVICES: ${{ needs.version.outputs.services }}
+          REPO: ${{ github.repository }}
+          ENVS: ${{ steps.bump.outputs.envs }}
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          {
+            echo "### v$VERSION → ${ENVS:-no environment}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            jq -r --arg r "$REPO" --arg v "$VERSION" '.[] | "| \(.) | `\($r)/\(.):\($v)` |"' <<< "$SERVICES"
+            echo "| Dal | \`${{ github.ref_name }}\` |"
+            echo "| Deploy | ${ENVS:-—}: ArgoCD automatic (autoSync) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Keeps the registry inside the free 500 MB quota: the newest 5 images per service stay, older
+  # ones (with their cosign signatures and SBOM/provenance attestations) are deleted. One image =
+  # one digest, so the `<version>` and `sha-<commit>` tags of a build count once. dev and prod move
+  # on different branches, so either may lag behind the other's builds: the tag EVERY environment
+  # runs (read from the env files on BOTH branches) is always kept — otherwise a few pushes on one
+  # branch would delete the image the other runs, and its next restart would fail to pull.
+  # Rolling prod back to a version older than the newest 5 means rebuilding it.
+  #
+  # Preview images (`pr-*`, pr.yml) are a separate population: they are EXCLUDED from the
+  # newest-5 count — otherwise a few busy PRs would push the images dev and prod run out of the
+  # top 5 and delete them — and swept on their own by age (second step).
+  cleanup:
+    needs: [release, version]
+    runs-on: ubuntu-latest
+    # A failed cleanup must not turn a finished release red.
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.version.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # both branches' env files
+      # Each env file is read from the branch its environment tracks (dev.yaml from dev, prod.yaml
+      # from main), after release pushed its bump. A file that cannot be read stops the cleanup.
+      - name: Versions the environments run
+        id: running
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          git fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'
+          tags="pr-*"
+          for file in projects/*/envs/"$SERVICE"/*.yaml; do
+            [ "$(basename "$file" .yaml)" = preview ] && continue
+            branch=$(.github/scripts/services.sh --revision "$file")
+            git rev-parse -q --verify "origin/$branch" >/dev/null || continue
+            tag=$(git show "origin/$branch:$file" 2>/dev/null | grep -m1 '^  tag:' | tr -d ' "' | cut -d: -f2) || true
+            [ -n "$tag" ] || { echo "::error::could not read the tag in $file ($branch); skipping cleanup"; exit 1; }
+            tags="$tags,$tag"
+          done
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "kept: $tags"
+      - uses: dataaxiom/ghcr-cleanup-action@d52806a0dc70b430571a37da1fde39733ffd640f # v1.2.2
+        with:
+          package: ${{ github.event.repository.name }}/${{ matrix.service }}
+          exclude-tags: ${{ steps.running.outputs.tags }}
+          keep-n-tagged: 5
+          delete-untagged: true
+          delete-orphaned-images: true
+      # A preview lives as long as its PR; images of PRs closed (or abandoned) more than 14 days
+      # ago go. An open PR that old gets a fresh image on its next push.
+      - uses: dataaxiom/ghcr-cleanup-action@d52806a0dc70b430571a37da1fde39733ffd640f # v1.2.2
+        with:
+          package: ${{ github.event.repository.name }}/${{ matrix.service }}
+          delete-tags: pr-*
+          older-than: 14 days

@@ -1,0 +1,165 @@
+{{- $root := . -}}
+{{- range $env, $cfg := .Values.environments }}
+{{- $ns := include "tenant.namespace" (dict "project" $root.Values.project "env" $env) }}
+{{/* The environment block may lack `quota`/`limitRange`: defaults are below,
+     but fall back to an empty dict first so there's no nil access error. */}}
+{{- $q := $cfg.quota | default dict }}
+{{- $lr := $cfg.limitRange | default dict }}
+{{- $tier := $cfg.tier | default "nonprod" }}
+{{- if not (has $tier (list "prod" "nonprod")) }}
+{{- fail (printf "%s: tier must be prod or nonprod, got %q" $env $tier) }}
+{{- end }}
+{{- /* SSD tier budget (ADR-0016). Default "0": nobody gets SSD unless a budget is written. */}}
+{{- $ssd := $q.ssdStorage | default "0" | toString }}
+{{- if and (eq $tier "nonprod") (ne $ssd "0") }}
+{{- fail (printf "%s: nonprod environments cannot use the SSD tier (quota.ssdStorage=%s); SSD is for prod only" $env $ssd) }}
+{{- end }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  {{- if eq $tier "nonprod" }}
+  annotations:
+    # The PodNodeSelector admission plugin (infra/capi/cluster.yaml, apiServer)
+    # adds this selector to EVERY pod in the namespace; conflicting pods are rejected.
+    # An app forgetting to set its own affinity changes nothing.
+    scheduler.alpha.kubernetes.io/node-selector: platform-lab.io/nonprod=true
+  {{- else if $cfg.dedicatedNodes }}
+  annotations:
+    # Prod only, and only when the environment asks for it (`dedicatedNodes: true`, ADR-0029): every
+    # pod in the namespace (apps, the CNPG database, its jobs) runs ONLY on the prod worker pool
+    # (infra/capi/workers.yaml). Dev's namespace pins itself to the other side
+    # (nonprod=true = the control plane), so neither can take the other's room.
+    # OFF by default: switching it on while no worker exists leaves every prod pod Pending.
+    # Add the workers first (make workers), wait for `kubectl get nodes -L platform-lab.io/nonprod`
+    # to list two nodes with `false`, then set the flag.
+    scheduler.alpha.kubernetes.io/node-selector: platform-lab.io/nonprod=false
+  {{- end }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+    # ── The two labels the platform layer relies on ───────────────────
+    # Admission policies and SLO alerts look at these instead of listing
+    # namespace NAMES. So adding a new project requires no change on the
+    # platform side.
+    platform-lab.io/managed: "true"
+    platform-lab.io/env: {{ $env }}
+    platform-lab.io/tier: {{ $tier }}
+    {{- if $cfg.preview }}
+    # Marks a PR preview namespace (templates/previews.yaml). Its
+    # Secrets come from templates/app-secrets.yaml, like every other environment.
+    platform-lab.io/preview: "true"
+    {{- end }}
+    # The policy bindings read this label to choose Deny or Warn+Audit
+    # (platform/policy/).
+    # Turning a new policy straight to enforce turns an existing violation
+    # you weren't aware of into an outage at deploy time; look at the
+    # `audit` report first.
+    #
+    # The environment NAME isn't used: a project may call its environment
+    # `test` instead of `dev`, and a name match would silently fall to enforce.
+    platform-lab.io/policy: {{ $cfg.policyMode | default "enforce" }}
+    # Image signatures are verified at admission here (platform/image-policies, ADR-0019) —
+    # in every long-lived environment, dev included: an unsigned image is not a "dev
+    # convenience", it is an image nobody can say where it came from. Not tied to policyMode on
+    # purpose. NOT in PR previews (ADR-0021): their images are built by pr.yml from this
+    # repository's own PRs, unsigned, and their tag changes on every push, which the webhook would
+    # rewrite to a digest and ArgoCD would fight forever.
+    {{- if not $cfg.preview }}
+    policy.sigstore.dev/include: "true"
+    {{- end }}
+
+    # ── Pod Security Admission ────────────────────────────────────────
+    # Kubernetes' built-in admission control. A pod violating the policy
+    # CANNOT BE CREATED — rejected up front, not warned about later.
+    #
+    #   baseline   : blocks known privilege escalations but leaves room for
+    #                debugging tools
+    #   restricted : the strictest. runAsNonRoot, seccompProfile,
+    #                allowPrivilegeEscalation=false, all capabilities
+    #                must be dropped
+    pod-security.kubernetes.io/enforce: {{ $cfg.psa | default "restricted" }}
+    pod-security.kubernetes.io/enforce-version: latest
+    # audit/warn are always one level higher: even if a violation isn't blocked,
+    # it shows up in the log and to the user. So you see what will break before
+    # moving to prod.
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    kubernetes.io/metadata.name: {{ $ns }}
+---
+# Resource ceiling per namespace.
+#
+# Not optional on a multi-project cluster: a namespace without quota eats the
+# whole cluster's resources through a bad HPA setting or a runaway Job.
+# NEIGHBOURING PROJECTS pay for it, and finding the cause takes hours.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ $ns }}-quota
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+spec:
+  hard:
+    requests.cpu: {{ $q.requestsCpu | default "4" | quote }}
+    requests.memory: {{ $q.requestsMemory | default "8Gi" }}
+    limits.memory: {{ $q.limitsMemory | default "8Gi" }}
+    pods: {{ $q.pods | default "30" | quote }}
+    # Persistent disks are capped too: no accidental 100 PVCs.
+    persistentvolumeclaims: {{ $q.pvc | default "10" | quote }}
+    # The SSD tier (StorageClass proxmox-ssd, platform/storage/classes/ssd.yaml) is small and
+    # shared with the control plane's disk. A class-scoped quota is how Kubernetes says "this
+    # namespace may claim at most N bytes of THAT class": feature/test = 0 (a PVC naming it is
+    # rejected at creation), prod = the budget in tenant.yaml. Everything else lands on the
+    # HDD default, which this quota doesn't touch.
+    proxmox-ssd.storageclass.storage.k8s.io/requests.storage: {{ $ssd | quote }}
+{{- if eq $tier "nonprod" }}
+---
+# In a nonprod namespace no pod can be created with a priority OTHER than
+# platform-nonprod (or with no priority class at all): quota 0.
+#
+# Why: feature/test being unable to open new nodes depends on pod priority
+# (platform/autoscaling/priorityclasses.yaml). A pod with no class, or with
+# `platform-prod`, would punch through that limit. Not an admission policy but Kubernetes'
+# own ResourceQuota — no extra component needed.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ $ns }}-priority
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+spec:
+  hard:
+    pods: "0"
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: NotIn
+        values: [platform-nonprod]
+{{- end }}
+---
+# Defaults for containers that don't specify resources.
+#
+# With ResourceQuota on, a pod without requests is REJECTED. Without a
+# LimitRange you'd have to write requests in every manifest; one forgotten spot
+# breaks the deploy. These two work together.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ $ns }}-defaults
+  namespace: {{ $ns }}
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      default:
+        memory: {{ $lr.defaultMemory | default "256Mi" }}
+      defaultRequest:
+        cpu: {{ $lr.defaultRequestCpu | default "50m" }}
+        memory: {{ $lr.defaultRequestMemory | default "128Mi" }}
+      # Deliberately NO CPU limit (ADR-0002). Not imposed in the LimitRange either.
+      max:
+        memory: {{ $lr.maxMemory | default "2Gi" }}
+{{- end }}

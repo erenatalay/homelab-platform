@@ -1,0 +1,46 @@
+# ----------------------------------------------------------------------------
+# HDD tier — the cluster DEFAULT (ADR-0016)
+#
+# Without a StorageClass the cluster has NO storage at all. Everything that
+# opens a PVC — the CNPG database, VictoriaMetrics, VictoriaLogs — stays Pending.
+#
+# Two tiers, two classes:
+#   proxmox-disk  (this file)  HDD  931 GB   feature (dev), test (staging), previews, monitoring
+#   proxmox-ssd   (ssd.yaml)   SSD  ~36 GB   prod only, within a quota budget
+#
+# This one is the default ON PURPOSE: a PVC that doesn't name a class lands on the big,
+# cheap disk. The SSD pool is small and shared with the control plane's own disk (etcd);
+# filling it is an outage, so nothing may reach it by accident. The name stays
+# `proxmox-disk` (not `-hdd`) so existing PVCs and the CNPG default keep working.
+#
+# The driver turns a PVC into a disk on Proxmox and attaches it to the VM the
+# pod is scheduled on. So the disk isn't a file inside the node but a separate
+# hypervisor-level resource: it survives even if the VM is deleted.
+# ----------------------------------------------------------------------------
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: proxmox-disk
+  annotations:
+    # The cluster's only default. With two defaults it becomes unclear which
+    # one a PVC lands on.
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: csi.proxmox.sinextra.dev
+parameters:
+  # The storage name on Proxmox (`pvesm status`). NOT the same as infra/proxmox
+  # `node_datastore`: that one is where the node VM's own disk lives (the SSD).
+  storage: hdd-storage
+  csi.storage.k8s.io/fstype: ext4
+  # Disk cache: `none` is right for a database. `writeback` looks fast, but
+  # unwritten data is lost on a sudden power cut — without a UPS on a home
+  # server that's a real risk.
+  cache: none
+  ssd: "false"
+
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+
+# WaitForFirstConsumer is MANDATORY. With Immediate, the disk would be created
+# before knowing which VM the pod lands on and could attach to the wrong node
+# — the pod would sit in ContainerCreating forever.
+volumeBindingMode: WaitForFirstConsumer

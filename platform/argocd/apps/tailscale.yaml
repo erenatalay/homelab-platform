@@ -1,0 +1,48 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tailscale-operator
+  namespace: argocd
+  annotations:
+    # Vault/External Secrets was removed. The OAuth credentials must be provided
+    # through a separate Secret/values source before deployment.
+    argocd.argoproj.io/sync-wave: "-4"
+spec:
+  project: platform
+  source:
+    repoURL: https://pkgs.tailscale.com/helmcharts
+    chart: tailscale-operator
+    targetRevision: 1.102.4
+    helm:
+      values: |
+        # Don't write the OAuth client to Git; provide it before deployment via
+        # a secure Secret or an external secret mechanism.
+        oauth:
+          clientId: ""
+          clientSecret: ""
+
+        operatorConfig:
+          hostname: platform-lab-operator
+          # The operator itself is a machine on the tailnet. The tag defines
+          # what it may do in the Tailscale policy.
+          defaultTags:
+            - "tag:k8s-operator"
+          logging: info
+
+        # Defaults for the proxy pods the operator creates.
+        proxyConfig:
+          defaultTags: "tag:k8s"
+
+        apiServerProxyConfig:
+          # Expose kube-apiserver on the tailnet too: `kubectl` works without a
+          # bastion tunnel. Had "noauth" been chosen instead of "true",
+          # everyone on the tailnet would get unauthenticated access — here the
+          # tailnet identity maps to a Kubernetes user and RBAC stays in effect
+          # (platform/rbac/).
+          mode: "true"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tailscale
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true, ServerSideApply=true]

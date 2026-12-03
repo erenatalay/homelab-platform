@@ -1,0 +1,79 @@
+{{- if not .Values.namespacesOnly }}
+{{- $root := . -}}
+# ----------------------------------------------------------------------------
+# Project-specific AppProject — the real isolation on a multi-project cluster
+#
+# With a single project a shared `apps` project was enough. With several it
+# isn't: an Application in `apps` could deploy into ANOTHER project's
+# namespace. A wrong `destination.namespace` value would mean overwriting a
+# neighbouring project's prod.
+#
+# Here each project has its own AppProject, and its destinations are ONLY its
+# own namespaces. No permission to write cluster-scoped resources.
+# ----------------------------------------------------------------------------
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: {{ .Values.project }}
+  namespace: argocd
+  labels:
+    {{- include "tenant.labels" $root | nindent 4 }}
+spec:
+  description: {{ .Values.displayName | default .Values.project | quote }}
+
+  sourceRepos:
+    - {{ .Values.repoURL | quote }}
+
+  destinations:
+    {{- range $env, $cfg := .Values.environments }}
+    - server: https://kubernetes.default.svc
+      namespace: {{ include "tenant.namespace" (dict "project" $root.Values.project "env" $env) }}
+    {{- end }}
+    {{- if .Values.previews.enabled }}
+    # Per-PR preview namespaces (templates/previews.yaml).
+    - server: https://kubernetes.default.svc
+      namespace: {{ include "tenant.namespace" (dict "project" $root.Values.project "env" "pr-*") }}
+    {{- end }}
+
+  # Cluster-scoped resources CANNOT BE WRITTEN. The empty list says exactly that:
+  # ClusterRole, ClusterRoleBinding, CRD, StorageClass, Namespace — none of them.
+  clusterResourceWhitelist: []
+
+  # Not everything inside the namespace either. ServiceAccount yes, but NO
+  # Role/RoleBinding — so an app can't escalate its own permissions.
+  namespaceResourceWhitelist:
+    - { group: "", kind: Service }
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: ServiceAccount }
+    # backend keeps uploaded media on a PVC (chart `persistence`). Without this entry ArgoCD
+    # refuses the whole sync: "resource :PersistentVolumeClaim is not permitted in project".
+    - { group: "", kind: PersistentVolumeClaim }
+    - { group: apps, kind: Deployment }
+    - { group: batch, kind: Job }
+    - { group: networking.k8s.io, kind: Ingress }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: autoscaling, kind: HorizontalPodAutoscaler }
+    - { group: policy, kind: PodDisruptionBudget }
+    - { group: monitoring.coreos.com, kind: ServiceMonitor }
+    # Traefik Middlewares: per-Ingress rate limit and body size (k8s/chart/templates/ingress.yaml).
+    - { group: traefik.io, kind: Middleware }
+
+  # Secrets are NOT WRITTEN by ArgoCD; External Secrets fills them (ADR-0005).
+  namespaceResourceBlacklist:
+    - { group: "", kind: Secret }
+
+  # ── Role: the project team can sync its own Applications ─────────
+  # It should be able to trigger its own deploys without going to the platform team;
+  # but it MUST NOT be able to CHANGE the project definition (source repo, target namespace).
+  roles:
+    - name: developer
+      description: {{ printf "%s team - can sync its own applications" .Values.owner.team | quote }}
+      policies:
+        - {{ printf "p, proj:%s:developer, applications, get, %s/*, allow" .Values.project .Values.project | quote }}
+        - {{ printf "p, proj:%s:developer, applications, sync, %s/*, allow" .Values.project .Values.project | quote }}
+        # `override` and `delete` are deliberately absent: rollback happens from
+        # Git, deletion is the platform team's job.
+      groups:
+        - {{ printf "%s-developer" .Values.owner.team | quote }}
+
+{{- end }}

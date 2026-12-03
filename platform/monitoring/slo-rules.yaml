@@ -1,0 +1,318 @@
+# SLO-based alerts — instead of "CPU went over 80%" style thresholds.
+#
+# Why: high CPU means nothing to a user. A failed user request does.
+# Threshold alerts wake people at midnight for nothing, people eventually
+# mute them, and then they miss the real incident too.
+#
+# SLO: 99.5% of requests succeed AND respond in under 300 ms (30 days).
+# Error budget: 0.5%.
+#
+# SCOPE: RED metrics are produced by `backend` (http_requests_total).
+# `web` is a Next.js app; it doesn't emit its own request metrics, that
+# layer's RED data comes from the ingress (Traefik). So there's an availability alert
+# for web here, and latency/error rate alerts will be built on ingress metrics.
+# Stating the scope explicitly is more honest than writing an alert and
+# leaving it there "not firing but present".
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform-lab-slo
+  namespace: monitoring
+  # A PrometheusRule on purpose: the VictoriaMetrics operator converts it to a
+  # VMRule, and the file stays readable for anyone who knows Prometheus.
+spec:
+  groups:
+    - name: backend.slo
+      rules:
+        # --- Recording rules: compute the expensive expression once ---
+        # Prometheus adds the `service` label itself from the ServiceMonitor
+        # target (the Kubernetes Service name). Grouped `by (service)` so
+        # adding a service doesn't require changing the rule.
+        - record: service:sli_error_ratio:rate5m
+          expr: |
+            sum by (service) (rate(http_requests_total{status=~"5..", route!=""}[5m]))
+            /
+            sum by (service) (rate(http_requests_total{route!=""}[5m]))
+
+        - record: service:sli_error_ratio:rate1h
+          expr: |
+            sum by (service) (rate(http_requests_total{status=~"5..", route!=""}[1h]))
+            /
+            sum by (service) (rate(http_requests_total{route!=""}[1h]))
+
+        - record: service:sli_error_ratio:rate6h
+          expr: |
+            sum by (service) (rate(http_requests_total{status=~"5..", route!=""}[6h]))
+            /
+            sum by (service) (rate(http_requests_total{route!=""}[6h]))
+
+        # --- Multi-window error budget burn-rate alerts ---
+        #
+        # A single window makes one of two mistakes: a short window is noisy
+        # (wakes you on a momentary blip), a long one is slow (the incident is
+        # long over). ANDing the two makes it both fast and quiet.
+        #
+        # 14.4x burn = the 30-day budget is gone in ~2 days -> page
+        - alert: ErrorBudgetBurnFast
+          expr: |
+            service:sli_error_ratio:rate5m > (14.4 * 0.005)
+            and
+            service:sli_error_ratio:rate1h > (14.4 * 0.005)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $labels.service }} is burning its error budget fast"
+            description: "Error rate is 14.4x the SLO over both the 5m and 1h windows. The budget is gone in ~2 days."
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/error-budget-burn.md"
+
+        # 6x burn = budget gone in ~5 days -> ticket, doesn't wake anyone at night
+        - alert: ErrorBudgetBurnSlow
+          expr: |
+            service:sli_error_ratio:rate1h > (6 * 0.005)
+            and
+            service:sli_error_ratio:rate6h > (6 * 0.005)
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.service }} is slowly burning its error budget"
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/error-budget-burn.md"
+
+        # --- Latency ---
+        - alert: LatencyHigh
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (service, le) (rate(http_request_duration_seconds_bucket{route!=""}[5m]))
+            ) > 0.3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.service }} p99 latency is above 300 ms"
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/latency-high.md"
+
+    - name: platform-lab.external
+      rules:
+        # ── EXTERNAL availability ───────────────────────────────────────
+        # If this is red while in-cluster metrics are green, the problem isn't
+        # the app: it's DNS, the load balancer, ingress or TLS. The fastest
+        # signal for narrowing down the root cause.
+        - alert: SiteUnreachable
+          expr: probe_success{tier="public"} == 0
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.instance }} is unreachable from outside"
+            description: >-
+              In-cluster metrics can look healthy while users still cannot
+              reach the site. Check in order: DNS → LB → ingress → TLS.
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/site-unreachable.md"
+
+        # A certificate silently expiring is the most annoying kind of outage:
+        # nothing changes, and one morning the site won't load. Warn 14 days
+        # ahead — cert-manager renews at 30 days left, so if it's still not
+        # renewed at 14 days the renewal mechanism is broken.
+        - alert: TlsCertExpiringSoon
+          expr: |
+            (probe_ssl_earliest_cert_expiry{tier="public"} - time()) / 86400 < 14
+          for: 1h
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.instance }} certificate expires in {{ $value | printf \"%.0f\" }} days"
+            description: "cert-manager should have renewed it 30 days ahead. Why did renewal not run?"
+
+        # Latency measured from outside: the time the user actually feels.
+        # Even if the app's p99 is 16 ms, a slow TLS handshake or LB is
+        # invisible from inside.
+        - alert: ExternalLatencyHigh
+          expr: probe_duration_seconds{tier="public"} > 2
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.instance }} is slow from outside ({{ $value | printf \"%.1f\" }} s)"
+
+    - name: platform-lab.availability
+      rules:
+        # These aren't SLOs, but they catch "silent degradation"; the metrics
+        # come from kube-state-metrics.
+        #
+        # ── Namespace filter: `.+-(dev|test|prod)` ─────────────────────────
+        # Project namespaces follow the `<project>-<env>` pattern (tenant chart,
+        # k8s/tenant/templates/_helpers.tpl). Service NAMES are no longer
+        # listed — every new service would require editing this file.
+        #
+        # Known coupling: if a project names an environment anything other than
+        # `dev|test|prod` (e.g. `staging`), it must be added here. The alternative
+        # was to look at a namespace label; that needs
+        # `--metric-labels-allowlist` configured in kube-state-metrics and doesn't
+        # remove the coupling, only moves it.
+        - alert: PodCrashLooping
+          expr: |
+            increase(kube_pod_container_status_restarts_total{
+              container="app", namespace=~".+-(dev|test|prod)"
+            }[15m]) > 3
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} keeps restarting"
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/crashloop.md"
+
+        # With no ready pods left, the service is effectively down.
+        - alert: NoReadyReplicas
+          expr: |
+            kube_deployment_status_replicas_ready{
+              namespace=~".+-(dev|test|prod)"
+            } == 0
+          for: 3m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.deployment }} has no ready pod"
+            description: >-
+              The service cannot take requests: every client that depends on it
+              gets errors.
+
+        # ── Capacity (single node, ADR-0015) ─────────────────────────
+        # There is no node autoscaler any more: when the node is full, pods stay
+        # Pending until somebody gives the VM more memory or removes load.
+        # So Pending is no longer "wait for a VM to boot" — 5 minutes is enough
+        # to know something is wrong.
+        - alert: ProdPodsUnschedulable
+          expr: |
+            sum by (namespace) (
+              kube_pod_status_unschedulable{namespace=~".+-prod"}
+            ) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.namespace }} has had an unschedulable pod for 5 minutes"
+            description: >-
+              No room left on the nodes. In order:
+              `kubectl describe node` → Allocated resources,
+              `kubectl top pods -A --sort-by=memory`, `kubectl describe pod <name>` Events.
+              Fix: stop nonprod (kubectl -n <ns> scale deploy --all --replicas=0),
+              add a worker, or give the VM more memory in Proxmox (docs/capacity.md).
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/capacity.md"
+
+        # For feature/test, Pending is EXPECTED when the node is full: prod
+        # always wins (PriorityClass platform-prod preempts platform-nonprod).
+        - alert: NonprodCapacityFull
+          expr: |
+            sum by (namespace) (
+              kube_pod_status_unschedulable{namespace=~".+-(dev|test)"}
+            ) > 0
+          for: 30m
+          labels: { severity: info }
+          annotations:
+            summary: "{{ $labels.namespace }} does not fit on the nodes"
+            description: >-
+              prod has priority, so nonprod pods are pending. Lower the quota or
+              the replica count, or give the VM more memory.
+
+        # Memory the kernel could hand out without killing anything. Below ~10% the
+        # page cache is gone, the node re-reads binaries from disk (this cluster read
+        # 539 GB in 30 hours that way) and the OOM killer is next.
+        - alert: NodeMemoryLow
+          expr: |
+            node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.instance }}: available memory {{ $value | humanizePercentage }} (threshold 10%)"
+            description: >-
+              `kubectl top pods -A --sort-by=memory | head`. A component with too
+              low a limit ends up in an OOMKilled loop (`kubectl get pods -A | grep -v Running`).
+              VM memory: Proxmox, docs/capacity.md.
+
+        # I/O stall: the share of time processes waited for disk (kernel PSI). This is
+        # what took the control plane down when etcd sat on a spinning disk: PSI "full"
+        # 75%, etcd "took too long" 16k times an hour, k3s restarting every few minutes.
+        # From node_exporter's `pressure` collector (on by default); if the metric ever
+        # disappears this alert goes silent, so NodeMetricsMissing below watches for that.
+        - alert: DiskIoPressure
+          expr: |
+            rate(node_pressure_io_stalled_seconds_total[5m]) > 0.20
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.instance }}: {{ $value | humanizePercentage }} of the time spent waiting on disk"
+            description: >-
+              etcd fsyncs on every write; on a slow disk k3s restarts.
+              Is the VM disk on the SSD (`local-lvm`)? `qm config <vmid> | grep scsi0`.
+              If a pod is the cause, check `kubectl top pods -A` and OOMKilled loops.
+
+        # SSD tier budget (ADR-0016). The class-scoped ResourceQuota is the hard stop (a PVC over
+        # it is rejected at creation); this warns BEFORE that, while there is still time to move
+        # a volume to the HDD tier. `hard` = 0 (feature/test) divides to NaN and never fires.
+        - alert: SsdBudgetFilling
+          expr: |
+            kube_resourcequota{type="used", resource="proxmox-ssd.storageclass.storage.k8s.io/requests.storage"}
+            / on (namespace, resourcequota, resource)
+            kube_resourcequota{type="hard", resource="proxmox-ssd.storageclass.storage.k8s.io/requests.storage"}
+            > 0.80
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}: {{ $value | humanizePercentage }} of the SSD budget used"
+            description: >-
+              The SSD pool is small and shared with the control plane disk. Put new volumes on
+              the HDD class (`proxmox-disk`); before raising the budget check the pool in Proxmox:
+              `ssh root@pve lvs -o lv_name,data_percent pve` (data should stay < 60%).
+
+        - alert: NodeMetricsMissing
+          expr: absent(node_pressure_io_stalled_seconds_total)
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "node-exporter pressure metrics are missing"
+            description: "DiskIoPressure and NodeMemoryLow depend on these metrics; we are blind."
+
+        # If HPA is pinned at its ceiling, scaling no longer protects you.
+        - alert: HpaAtMax
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{namespace=~".+-(dev|test|prod)"}
+            >=
+            kube_horizontalpodautoscaler_spec_max_replicas{namespace=~".+-(dev|test|prod)"}
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} is stuck at max replicas"
+            description: "Capacity ceiling reached, or scale-down does not work (the memory-metric trap)."
+
+    # ── Silent failures ──────────────────────────────────────────────────
+    # What the alerts in this group share: things that can stay broken for
+    # months without anyone noticing. None of them hurts users IMMEDIATELY —
+    # and by the time they do, it's too late.
+    - name: platform-lab.silent-failure
+      rules:
+        # Certificate isn't renewing: in 30 days the site goes down entirely
+        # and you start looking for the cause that same day.
+        - alert: CertificateExpiringSoon
+          expr: |
+            (certmanager_certificate_expiration_timestamp_seconds - time()) / 86400 < 21
+          for: 1h
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.name }} certificate expires within {{ $value | printf \"%.0f\" }} days"
+            description: >-
+              cert-manager normally renews 30 days ahead. Down to 21 days means
+              renewal WAS tried and failed. The usual cause is that the HTTP-01
+              challenge is not reachable from outside.
+            runbook_url: "https://github.com/your-github-user/homelab-platform/blob/main/docs/runbooks/site-unreachable.md"
+
+        # If ArgoCD can't sync, Git is no longer the source of truth —
+        # what runs in the cluster starts to drift from what's in Git.
+        - alert: ArgoCDSyncBroken
+          expr: |
+            argocd_app_info{sync_status!="Synced"} == 1
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.name }} has been out of sync for 30 minutes"
+            description: >-
+              Git and the cluster disagree. A policy denial, a missing CRD or an
+              AppProject restriction: `kubectl -n argocd describe
+              application {{ $labels.name }}`
+
+    # Audit log alerts: audit-rules.yaml (LogsQL over VictoriaLogs).

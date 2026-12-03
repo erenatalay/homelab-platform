@@ -1,0 +1,283 @@
+# ----------------------------------------------------------------------------
+# Operational hygiene — things that will help you at 3 a.m.
+#
+# ValidatingAdmissionPolicy (VAP): evaluated by the API server itself, in CEL.
+# Replaces Kyverno (ADR-0014): same rules, ~600 MB less, nothing extra to keep
+# running — if the API server is up, the policies are up.
+#
+# ── How a policy reaches a workload ──────────────────────────────────────
+# Kyverno "autogen" copied Pod rules onto Deployments etc. VAP has no autogen,
+# so each policy matches the WORKLOADS directly and reads their pod template
+# (variables.podSpec). The bad Deployment is rejected at `kubectl apply` /
+# ArgoCD sync, with the message — not minutes later as a ReplicaSet event.
+#
+# Pods created by a controller (ownerReferences set) are skipped: their
+# controller was already checked. Only bare Pods are checked as Pods.
+#
+# ── Enforce vs audit ─────────────────────────────────────────────────────
+# Every policy has TWO bindings, chosen by the namespace's labels (stamped by
+# the tenant chart, k8s/tenant/templates/namespaces.yaml):
+#   platform-lab.io/managed=true                               → Deny
+#   platform-lab.io/managed=true + platform-lab.io/policy=audit → Warn + Audit
+# Audit lands in the API server audit log (ADR-0010); Warn shows in kubectl/ArgoCD.
+# Namespace NAMES aren't listed anywhere: a new project needs no edit here.
+# ----------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-probes
+  annotations:
+    policies.platform-lab.io/description: >-
+      Every container must have a readiness and a liveness probe.
+spec:
+  failurePolicy: Fail
+  # Job and CronJob are deliberately NOT matched. A one-off job doesn't answer
+  # "is it ready", and restarting it when it hangs isn't wanted either. CNPG's
+  # initdb Job carries no probes, and shouldn't: matching it would BLOCK the
+  # database's first start. Its Pods are skipped too (they have an owner).
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets, daemonsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+  matchConditions:
+    - name: bare-pod-or-workload
+      expression: >-
+        object.kind != 'Pod' || !has(object.metadata.ownerReferences)
+        || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: podSpec
+      expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+  validations:
+    - expression: "variables.podSpec.containers.all(c, has(c.readinessProbe))"
+      message: >-
+        readinessProbe is required. Without it a pod gets traffic before it is ready and
+        a rolling update silently turns into an outage.
+    - expression: "variables.podSpec.containers.all(c, has(c.livenessProbe))"
+      message: >-
+        livenessProbe is required. A hung process cannot recover on its own.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-memory-limits
+  annotations:
+    policies.platform-lab.io/description: >-
+      Memory request and limit are required. A CPU limit is deliberately NOT required.
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets, daemonsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [jobs, cronjobs]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+  matchConditions:
+    - name: bare-pod-or-workload
+      expression: >-
+        object.kind != 'Pod' || !has(object.metadata.ownerReferences)
+        || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec
+  validations:
+    - expression: >-
+        variables.podSpec.containers.all(c, has(c.resources)
+          && has(c.resources.requests) && 'memory' in c.resources.requests
+          && has(c.resources.limits) && 'memory' in c.resources.limits)
+      message: >-
+        Memory request and limit are required (ADR-0002). A pod without a limit
+        drives the node into OOM and takes its neighbours down. A CPU limit is
+        deliberately not required.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-owner-labels
+  annotations:
+    policies.platform-lab.io/description: >-
+      Every workload must name its owner.
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [cronjobs]
+        operations: [CREATE, UPDATE]
+  validations:
+    - expression: >-
+        object.metadata.?labels[?'app.kubernetes.io/name'].orValue('') != ''
+        && object.metadata.?labels[?'app.kubernetes.io/part-of'].orValue('') != ''
+      message: >-
+        The app.kubernetes.io/name and app.kubernetes.io/part-of labels are
+        required. At 3 a.m. "what is this, who deployed it" needs an answer.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-default-serviceaccount
+  annotations:
+    policies.platform-lab.io/description: >-
+      Pods cannot run as the shared `default` identity.
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, statefulsets, daemonsets]
+        operations: [CREATE, UPDATE]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [jobs, cronjobs]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+  matchConditions:
+    - name: bare-pod-or-workload
+      expression: >-
+        object.kind != 'Pod' || !has(object.metadata.ownerReferences)
+        || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec
+  validations:
+    # An EMPTY serviceAccountName is rejected too: the pod would get `default`.
+    # (Kyverno only checked the field when present, so a template without it
+    # passed and the Pod was rejected later — VAP catches it on the workload.)
+    - expression: "variables.podSpec.?serviceAccountName.orValue('default') != 'default'"
+      message: >-
+        The `default` ServiceAccount cannot be used. Every workload needs its own
+        identity; a shared one breaks both the audit log and authorization
+        (k8s/chart/templates/serviceaccount.yaml).
+---
+# ── Bindings: Deny in managed namespaces, Warn + Audit where policy=audit ──
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-probes-enforce
+spec:
+  policyName: require-probes
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-probes-audit
+spec:
+  policyName: require-probes
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-memory-limits-enforce
+spec:
+  policyName: require-memory-limits
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-memory-limits-audit
+spec:
+  policyName: require-memory-limits
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-owner-labels-enforce
+spec:
+  policyName: require-owner-labels
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-owner-labels-audit
+spec:
+  policyName: require-owner-labels
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-default-serviceaccount-enforce
+spec:
+  policyName: disallow-default-serviceaccount
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - { key: platform-lab.io/managed, operator: In, values: ["true"] }
+        - { key: platform-lab.io/policy, operator: NotIn, values: [audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-default-serviceaccount-audit
+spec:
+  policyName: disallow-default-serviceaccount
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        platform-lab.io/managed: "true"
+        platform-lab.io/policy: audit

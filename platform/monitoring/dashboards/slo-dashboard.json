@@ -1,0 +1,180 @@
+{
+  "title": "platform-lab · SLO and Error Budget",
+  "uid": "platform-lab-slo",
+  "tags": ["slo", "platform-lab"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(http_requests_total, service)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Error budget left (30 days)",
+      "description": "1 - (error rate / 0.005). Near zero: freeze new releases.",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.25 },
+              { "color": "green", "value": 0.5 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "clamp_min(1 - (sum(increase(http_requests_total{status=~\"5..\",service=~\"$service\"}[30d])) / clamp_min(sum(increase(http_requests_total{service=~\"$service\"}[30d])), 1)) / 0.005, 0)"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Reachable from outside",
+      "description": "Blackbox probe. Red here means the problem is not the app: DNS / LB / ingress / TLS.",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "UNREACHABLE", "color": "red" } } },
+            { "type": "value", "options": { "1": { "text": "REACHABLE", "color": "green" } } }
+          ]
+        }
+      },
+      "targets": [{ "refId": "A", "expr": "min(probe_success{tier=\"public\"})" }]
+    },
+    {
+      "type": "stat",
+      "title": "Certificate (days)",
+      "description": "cert-manager renews 30 days ahead. Below 14 days means renewal is broken.",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "d",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 14 },
+              { "color": "green", "value": 30 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "min((probe_ssl_earliest_cert_expiry{tier=\"public\"} - time()) / 86400)"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Requests / s",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(http_requests_total{service=~\"$service\"}[5m]))" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Error budget burn rate",
+      "description": "Above 14.4 = budget gone in ~2 days (page). Above 6 = ~5 days (ticket).",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 6 },
+              { "color": "red", "value": 14.4 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "refId": "A", "expr": "service:sli_error_ratio:rate5m{service=~\"$service\"} / 0.005", "legendFormat": "5m" },
+        { "refId": "B", "expr": "service:sli_error_ratio:rate1h{service=~\"$service\"} / 0.005", "legendFormat": "1h" },
+        { "refId": "C", "expr": "service:sli_error_ratio:rate6h{service=~\"$service\"} / 0.005", "legendFormat": "6h" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency — p50 / p95 / p99 (SLO threshold 300 ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "fillOpacity": 0 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.3 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{service=~\"$service\"}[5m])))", "legendFormat": "p50" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service=~\"$service\"}[5m])))", "legendFormat": "p95" },
+        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{service=~\"$service\"}[5m])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Database pool — SATURATION (moves before errors do)",
+      "description": "waiting > 0 means requests wait for a connection: latency rises while the error rate can still be 0%. The early signal of a pool exhaustion incident.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 20 } } },
+      "targets": [
+        { "refId": "A", "expr": "sum(db_pool_connections{state=\"total\"})", "legendFormat": "used" },
+        { "refId": "B", "expr": "sum(db_pool_connections{state=\"waiting\"})", "legendFormat": "BEKLEYEN" },
+        { "refId": "C", "expr": "sum(db_pool_connections{state=\"max\"})", "legendFormat": "tavan" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Request rate by status",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" } } } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(http_requests_total{service=~\"$service\"}[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    }
+  ]
+}

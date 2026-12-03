@@ -1,0 +1,22 @@
+# App-of-apps: one of the two resources applied by hand, together with `projects.yaml`.
+# This application reads everything else (platform components + app
+# environments) from Git and installs it.
+# So the answer to "who applied this" in the cluster is always the same: Git.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/your-github-user/homelab-platform.git
+    targetRevision: main
+    path: platform/argocd/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

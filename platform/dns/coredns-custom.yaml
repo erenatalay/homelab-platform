@@ -1,0 +1,39 @@
+# ----------------------------------------------------------------------------
+# CoreDNS extension — extending k3s's own configuration WITHOUT OVERWRITING it
+#
+# k3s manages CoreDNS's main Corefile itself and rewrites it on every upgrade.
+# Manual changes there silently disappear on the next k3s upgrade. The
+# `coredns-custom` ConfigMap exists for this: k3s `import`s it into the main
+# configuration and it survives upgrades.
+#
+# Key names matter: `*.server` is a server block, `*.override` are lines
+# appended to the existing block.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  # ── Names inside the VPC: the private zone lab.internal ───────────────
+  # Proxmox SDN's `simple` zone has no DNS service (bridge + SNAT only), so the
+  # zone is served by our own authoritative server, vpc-dns.yaml (ADR-0024).
+  # This block sends only that domain there; every other name still goes
+  # through k3s's default block. A separate server block, so `cache` and
+  # `forward` here don't clash with the ones k3s already uses (see below).
+  # The IP is vpc-dns's fixed ClusterIP (address plan: infra/check-network.py).
+  lab-internal.server: |
+    lab.internal:53 {
+        errors
+        cache 30
+        forward . 10.96.0.53
+    }
+
+  # ── NO default.override — on purpose ─────────────────────────────────
+  # k3s's Corefile already has `cache 30`, `loop` and `forward . /etc/resolv.conf`
+  # in the default server block, and `*.override` keys are imported INTO that
+  # block. CoreDNS refuses a plugin used twice in one block ("this plugin can
+  # only be used once per Server Block") and doesn't start: cluster DNS gone.
+  # The cache/forward tuning that used to live here is therefore dropped; the
+  # k3s defaults are fine at this traffic (docs/capacity.md). Only add keys for
+  # plugins the k3s Corefile does NOT already use, or new `*.server` blocks.

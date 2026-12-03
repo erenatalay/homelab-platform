@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "service.fullname" . }}
+  labels:
+    {{- include "service.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "service.selectorLabels" . | nindent 4 }}
+  ports:
+    # The port name is part of the contract: ServiceMonitor looks for it.
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http

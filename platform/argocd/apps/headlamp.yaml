@@ -1,0 +1,68 @@
+# ----------------------------------------------------------------------------
+# Headlamp: a live web UI for the cluster (Kubernetes SIG UI project)
+#
+#   https://headlamp.<tailnet>.ts.net  → nodes, pods, live logs, events, workloads, CPU/RAM
+#
+# Tailnet only (platform/tailscale/tailnet-ingress.yaml), never on the public IP. Login is a
+# short-lived token of the `headlamp` ServiceAccount: `make headlamp-token`.
+#
+# READ-ONLY on purpose: the ServiceAccount is bound to `cluster-viewer` (platform/rbac/roles.yaml),
+# not to the chart's default cluster-admin. It can see nodes, pods and their logs, but not secrets,
+# and it can't exec, delete or scale. Changing live state stays with Git/ArgoCD and kubectl.
+#
+# Why Headlamp and not Dokploy: Dokploy is a Docker Swarm PaaS; it only sees its own Docker hosts,
+# not k3s nodes or pods, and it would fight Traefik for :80/:443 on the node. Metrics history and
+# log search stay in VictoriaMetrics/VictoriaLogs/Grafana; Headlamp is the live view.
+# ----------------------------------------------------------------------------
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: headlamp
+  namespace: argocd
+  annotations:
+    # Before tailnet-services (-2) and egress (-1): both write into the `headlamp` namespace this
+    # app creates.
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  project: platform
+  source:
+    repoURL: https://kubernetes-sigs.github.io/headlamp/
+    chart: headlamp
+    targetRevision: 0.46.0
+    helm:
+      values: |
+        image:
+          # Pinned by digest (multi-arch index), like every third-party image here.
+          tag: "v0.46.0@sha256:8a0ef97527544baa2b35825940ddf4db6e2d09c30cd5aa31fd269ff604cc8b75"
+
+        config:
+          # A login lasts one working day.
+          sessionTTL: 28800
+
+        # Read-only instead of the chart's default cluster-admin.
+        clusterRoleBinding:
+          create: true
+          clusterRoleName: cluster-viewer
+
+        podSecurityContext:
+          seccompProfile: { type: RuntimeDefault }
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+          privileged: false
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true   # the chart adds an emptyDir at /tmp for this
+          capabilities: { drop: [ALL] }
+
+        # NOT measured: a first guess for a small Go server + static UI.
+        # Measure with `kubectl top pod -n headlamp` after a day and adjust.
+        resources:
+          requests: { cpu: 10m, memory: 64Mi }
+          limits: { memory: 192Mi }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: headlamp
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true, ServerSideApply=true]

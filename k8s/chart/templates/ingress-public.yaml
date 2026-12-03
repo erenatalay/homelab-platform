@@ -1,0 +1,86 @@
+{{- if and .Values.ingress.enabled .Values.ingress.public.enabled }}
+{{- /*
+A SECOND Ingress for traffic that arrives through the cluster's load balancer (kube-vip →
+Traefik, 10.10.1.200) — in practice the Cloudflare tunnel (platform/public-tunnel). The tailnet
+Ingress in ingress.yaml is untouched: it goes through the Tailscale operator's proxy, straight to
+the Service, so it never sees these limits.
+
+Traefik gives what the tailnet path can't: a request body cap and a per-client rate limit.
+*/ -}}
+{{- $name := printf "%s-public" (include "service.fullname" .) }}
+{{- $rl := .Values.ingress.public.rateLimit }}
+{{- $mw := list "body" }}
+{{- if $rl.enabled }}
+{{- $mw = concat $mw (list "ratelimit" "inflight") }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "service.labels" . | nindent 4 }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: {{ range $i, $m := $mw }}{{ if $i }},{{ end }}{{ $.Release.Namespace }}-{{ $name }}-{{ $m }}@kubernetescrd{{ end }}
+spec:
+  ingressClassName: {{ .Values.ingress.public.className }}
+  rules:
+    # No `host` = every host. The Cloudflare quick tunnel has a random name that changes on each
+    # restart; with a real domain, set ingress.public.host.
+    - {{- with .Values.ingress.public.host }}
+      host: {{ . }}
+      {{- end }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "service.fullname" . }}
+                port:
+                  name: http
+---
+# Request body limit: larger uploads get 413 at the edge instead of being streamed into memory.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $name }}-body
+  labels:
+    {{- include "service.labels" . | nindent 4 }}
+spec:
+  buffering:
+    maxRequestBodyBytes: {{ mul .Values.ingress.maxBodyMiB 1048576 }}
+{{- if $rl.enabled }}
+---
+# ── Rate limit, per REAL client ───────────────────────────────────────────
+# Behind the Cloudflare tunnel every request reaches Traefik from the cloudflared pod, so
+# the source address is one and the same for everybody: counting by it would cut the whole site
+# at the first busy minute. Cloudflare puts the visitor's address in `CF-Connecting-IP` (and
+# overwrites any value the visitor sent), so that header is the key.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $name }}-ratelimit
+  labels:
+    {{- include "service.labels" . | nindent 4 }}
+spec:
+  rateLimit:
+    average: {{ $rl.rps }}
+    period: 1s
+    burst: {{ mul $rl.rps $rl.burstMultiplier }}
+    sourceCriterion:
+      requestHeaderName: {{ $rl.sourceHeader }}
+---
+# Concurrent requests from the same client (slow clients holding connections open).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $name }}-inflight
+  labels:
+    {{- include "service.labels" . | nindent 4 }}
+spec:
+  inFlightReq:
+    amount: {{ $rl.connections }}
+    sourceCriterion:
+      requestHeaderName: {{ $rl.sourceHeader }}
+{{- end }}
+{{- end }}

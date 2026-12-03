@@ -51,7 +51,7 @@ jobs:
           if [ -f yarn.lock ]; then echo "name=yarn" >> "$GITHUB_OUTPUT"; echo "lock=yarn.lock" >> "$GITHUB_OUTPUT"
           else echo "name=npm" >> "$GITHUB_OUTPUT"; echo "lock=package-lock.json" >> "$GITHUB_OUTPUT"; fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: ${{ steps.pm.outputs.name }}

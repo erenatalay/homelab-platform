@@ -1,6 +1,6 @@
 # The example service. Build context is the REPO ROOT (CI: docker build -f <path>/Dockerfile .),
 # and .dockerignore allow-lists only service directories.
-FROM node:22-alpine
+FROM node:25-alpine
 WORKDIR /app
 ENV NODE_ENV=production PORT=8080
 RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
